@@ -46,6 +46,7 @@ class OperationsConsole(cmd.Cmd):
         self.stdout.flush()
 
     def do_status(self, _argument: str) -> None:
+        """status: show API health, connected users, and server totals."""
         metrics = self.app.state.metrics.snapshot()
         with self.app.state.database.connect() as connection:
             counts = connection.execute(
@@ -77,9 +78,11 @@ class OperationsConsole(cmd.Cmd):
         self._write(f"Messages sent since start: {metrics['total_messages']}")
 
     def do_health(self, argument: str) -> None:
+        """health: show the current backend status."""
         self.do_status(argument)
 
     def do_servers(self, _argument: str) -> None:
+        """servers: list chat spaces, owners, and member counts."""
         with self.app.state.database.connect() as connection:
             servers = connection.execute(
                 """
@@ -102,6 +105,7 @@ class OperationsConsole(cmd.Cmd):
             )
 
     def do_connected(self, _argument: str) -> None:
+        """connected: list users with active WebSocket connections."""
         users = self.app.state.metrics.snapshot()["connected_users"]
         if not users:
             self._write("No users are currently connected.")
@@ -112,6 +116,7 @@ class OperationsConsole(cmd.Cmd):
             )
 
     def do_logs(self, argument: str) -> None:
+        """logs [count]: show recent connection, message, and admin events."""
         try:
             count = int(argument.strip()) if argument.strip() else 20
         except ValueError:
@@ -128,6 +133,7 @@ class OperationsConsole(cmd.Cmd):
             self._write(f"{event['time']}  {event['message']}")
 
     def do_create(self, argument: str) -> None:
+        """create <owner> "<name>": create a chat space and print its invite."""
         try:
             parts = shlex.split(argument)
         except ValueError as error:
@@ -163,6 +169,7 @@ class OperationsConsole(cmd.Cmd):
         )
 
     def do_delete(self, argument: str) -> None:
+        """delete <id> [--yes]: delete a chat space and all its data."""
         try:
             parts = shlex.split(argument)
             if len(parts) not in (1, 2) or (len(parts) == 2 and parts[1] != "--yes"):
@@ -223,6 +230,7 @@ class OperationsConsole(cmd.Cmd):
         self._write(f"Deleted chat server #{server_id} and its data.")
 
     def do_exit(self, _argument: str) -> bool:
+        """exit: stop the API and close this console."""
         self._write("Stopping Zircon...")
         return True
 

@@ -2,10 +2,6 @@
 instructions.txt
 .lite_workspace.lua
 
-# binaries and builds
-/bin
-/dist
-
 # client
 neutralino.js
 
@@ -18,6 +14,8 @@ neutralino.config.json
 __pycache__/
 *.py[cod]
 server/.venv/
+server/.build-venv/
+server/.build/
 server/zircon.sqlite3*
 auth_info.json
 __init__.py
