@@ -1,3 +1,4 @@
+import secrets
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -80,6 +81,41 @@ class Database:
                 (server_id, user_id),
             ).fetchone()
         return membership is not None
+
+    def create_chat_server(self, name: str, owner_id: int) -> dict:
+        invite_code = secrets.token_urlsafe(24)
+        created_at = utc_now()
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO chat_servers (name, owner_id, invite_code, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (name, owner_id, invite_code, created_at),
+            )
+            server_id = cursor.lastrowid
+            connection.execute(
+                "INSERT INTO memberships (server_id, user_id, joined_at) VALUES (?, ?, ?)",
+                (server_id, owner_id, created_at),
+            )
+            connection.execute(
+                "INSERT INTO channels (server_id, name, created_at) VALUES (?, ?, ?)",
+                (server_id, "general", created_at),
+            )
+        return {
+            "id": server_id,
+            "name": name,
+            "owner_id": owner_id,
+            "created_at": created_at,
+            "invite_code": invite_code,
+        }
+
+    def delete_chat_server(self, server_id: int) -> bool:
+        with self.connect() as connection:
+            cursor = connection.execute(
+                "DELETE FROM chat_servers WHERE id = ?", (server_id,)
+            )
+        return cursor.rowcount > 0
 
     def create_message(self, channel_id: int, author_id: int, content: str) -> dict:
         created_at = utc_now()

@@ -306,6 +306,8 @@ function connectWebSocket(serverId, channelId) {
         } else if (payload.type === "message" && payload.message) {
             state.messages.set(payload.message.id, payload.message);
             renderMessages();
+        } else if (payload.type === "server_deleted") {
+            websocket.close(4404, "This chat server was deleted.");
         } else if (payload.type === "error") {
             showNotice(payload.detail || "The chat server rejected that message.");
         }

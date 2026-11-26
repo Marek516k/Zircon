@@ -18,6 +18,7 @@ from .security import (
     hash_password,
     verify_password,
 )
+from .metrics import ServerMetrics
 from .storage import Database, utc_now
 
 logger = logging.getLogger("zircon_server")
@@ -67,6 +68,8 @@ def create_app(
     app.state.secret_key = resolved_secret
     app.state.channel_connections = {}
     app.state.connections_lock = asyncio.Lock()
+    app.state.event_loop = None
+    app.state.metrics = ServerMetrics()
 
     cors_origins = [
         origin.strip()
@@ -183,32 +186,11 @@ def create_app(
         name = payload.name.strip()
         if not name:
             raise HTTPException(status_code=422, detail="Server name cannot be empty.")
-        invite_code = secrets.token_urlsafe(24)
-        created_at = utc_now()
-        with database.connect() as connection:
-            cursor = connection.execute(
-                """
-                INSERT INTO chat_servers (name, owner_id, invite_code, created_at)
-                VALUES (?, ?, ?, ?)
-                """,
-                (name, user["id"], invite_code, created_at),
-            )
-            server_id = cursor.lastrowid
-            connection.execute(
-                "INSERT INTO memberships (server_id, user_id, joined_at) VALUES (?, ?, ?)",
-                (server_id, user["id"], created_at),
-            )
-            connection.execute(
-                "INSERT INTO channels (server_id, name, created_at) VALUES (?, ?, ?)",
-                (server_id, "general", created_at),
-            )
-        return {
-            "id": server_id,
-            "name": name,
-            "owner_id": user["id"],
-            "created_at": created_at,
-            "invite_code": invite_code,
-        }
+        server = database.create_chat_server(name, user["id"])
+        app.state.metrics.record_event(
+            f"Chat server {server['id']} created by {user['username']}."
+        )
+        return server
 
     @app.post("/api/servers/join")
     def join_server(
@@ -351,13 +333,14 @@ def create_app(
             await websocket.close(code=4404, reason="Channel not found.")
             return
 
+        app.state.event_loop = asyncio.get_running_loop()
         async with app.state.connections_lock:
             app.state.channel_connections.setdefault(channel_id, set()).add(websocket)
-        await websocket.send_json(
-            {"type": "ready", "user": _public_user(user), "channel_id": channel_id}
-        )
-
+        app.state.metrics.user_connected(user_id, user["username"])
         try:
+            await websocket.send_json(
+                {"type": "ready", "user": _public_user(user), "channel_id": channel_id}
+            )
             while True:
                 payload = await websocket.receive_json()
                 content = payload.get("content") if isinstance(payload, dict) else None
@@ -371,12 +354,22 @@ def create_app(
                         {"type": "error", "detail": "Messages cannot exceed 4000 characters."}
                     )
                     continue
-                message = database.create_message(channel_id, user_id, content.strip())
+                try:
+                    message = database.create_message(
+                        channel_id, user_id, content.strip()
+                    )
+                except sqlite3.IntegrityError:
+                    await websocket.close(
+                        code=4404, reason="Chat server or channel no longer exists."
+                    )
+                    break
+                app.state.metrics.message_sent(user["username"], channel_id)
                 await broadcast(channel_id, message)
         except WebSocketDisconnect:
             pass
         finally:
             async with app.state.connections_lock:
                 app.state.channel_connections.get(channel_id, set()).discard(websocket)
+            app.state.metrics.user_disconnected(user_id)
 
     return app

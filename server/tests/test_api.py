@@ -1,11 +1,18 @@
+import io
+import os
+import socket
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from zircon_server.app import create_app
+from zircon_server.console import OperationsConsole
+from zircon_server.console import run_console
 from zircon_server.security import decode_access_token
 
 
@@ -16,6 +23,7 @@ class ChatServerApiTests(unittest.TestCase):
             database_path=Path(self.temp_dir.name) / "test.sqlite3",
             secret_key="test-secret-key-for-zircon-tests",
         )
+        self.app = app
         self.client = TestClient(app)
 
     def tearDown(self):
@@ -136,6 +144,72 @@ class ChatServerApiTests(unittest.TestCase):
         self.assertEqual(
             history.json()[0]["content"], "Hello from a hosted server"
         )
+
+    def test_operations_console_manages_chat_spaces_and_live_connections(self):
+        token, user = self.register("host_user")
+        output = io.StringIO()
+        console = OperationsConsole(
+            self.app,
+            SimpleNamespace(
+                started=True,
+                config=SimpleNamespace(host="127.0.0.1", port=8000),
+            ),
+            stdin=io.StringIO(),
+            stdout=output,
+        )
+        console.onecmd(f'create {user["username"]} "Global room"')
+        with self.app.state.database.connect() as connection:
+            server = connection.execute(
+                "SELECT id FROM chat_servers WHERE name = ?", ("Global room",)
+            ).fetchone()
+            channel = connection.execute(
+                "SELECT id FROM channels WHERE server_id = ?", (server["id"],)
+            ).fetchone()
+
+        with self.client.websocket_connect(
+            f"/api/servers/{server['id']}/channels/{channel['id']}/ws"
+        ) as websocket:
+            websocket.send_json({"type": "authenticate", "token": token})
+            websocket.receive_json()
+            console.onecmd("connected")
+            self.assertIn("host_user (1 WebSocket connection(s))", output.getvalue())
+
+            console.onecmd(f"delete {server['id']} --yes")
+            self.assertEqual(websocket.receive_json()["type"], "server_deleted")
+            with self.assertRaises(WebSocketDisconnect) as disconnect:
+                websocket.receive_json()
+            self.assertEqual(disconnect.exception.code, 4404)
+
+        self.assertEqual(
+            self.client.get(
+                f"/api/servers/{server['id']}/channels", headers=self.auth(token)
+            ).status_code,
+            404,
+        )
+        self.assertIn("Deleted chat server", output.getvalue())
+        self.assertEqual(self.app.state.metrics.snapshot()["connected_users"], [])
+
+    def test_console_reports_when_listen_port_is_already_in_use(self):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        try:
+            with patch.dict(
+                os.environ,
+                {
+                    "ZIRCON_DATABASE": str(Path(self.temp_dir.name) / "console.sqlite3"),
+                    "ZIRCON_SECRET_KEY": "test-console-secret",
+                    "ZIRCON_HOST": "127.0.0.1",
+                    "ZIRCON_PORT": str(port),
+                },
+            ):
+                with self.assertRaisesRegex(
+                    RuntimeError, "address may already be in use"
+                ):
+                    run_console()
+        finally:
+            listener.close()
 
     def test_authentication_is_required_for_api(self):
         response = self.client.get("/api/servers")
