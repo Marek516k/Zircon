@@ -117,6 +117,24 @@ class Database:
             )
         return cursor.rowcount > 0
 
+    def delete_all_chat_servers(self) -> int:
+        with self.connect() as connection:
+            cursor = connection.execute("DELETE FROM chat_servers")
+        return cursor.rowcount
+
+    def delete_user(self, user_id: int) -> bool:
+        with self.connect() as connection:
+            cursor = connection.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        return cursor.rowcount > 0
+
+    def delete_channel(self, server_id: int, channel_id: int) -> bool:
+        with self.connect() as connection:
+            cursor = connection.execute(
+                "DELETE FROM channels WHERE id = ? AND server_id = ?",
+                (channel_id, server_id),
+            )
+        return cursor.rowcount > 0
+
     def create_message(self, channel_id: int, author_id: int, content: str) -> dict:
         created_at = utc_now()
         with self.connect() as connection:

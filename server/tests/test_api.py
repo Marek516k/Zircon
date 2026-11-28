@@ -41,6 +41,19 @@ class ChatServerApiTests(unittest.TestCase):
     def auth(self, token: str) -> dict:
         return {"Authorization": f"Bearer {token}"}
 
+    def operations_console(self, stdin: str = "") -> tuple[OperationsConsole, io.StringIO]:
+        output = io.StringIO()
+        console = OperationsConsole(
+            self.app,
+            SimpleNamespace(
+                started=True,
+                config=SimpleNamespace(host="127.0.0.1", port=8000),
+            ),
+            stdin=io.StringIO(stdin),
+            stdout=output,
+        )
+        return console, output
+
     def test_registration_login_and_duplicate_username(self):
         token, user = self.register("host_user")
         self.assertEqual(user["username"], "host_user")
@@ -188,6 +201,173 @@ class ChatServerApiTests(unittest.TestCase):
         )
         self.assertIn("Deleted chat server", output.getvalue())
         self.assertEqual(self.app.state.metrics.snapshot()["connected_users"], [])
+
+    def test_console_deletes_all_servers_after_confirmation(self):
+        token, user = self.register("host_user")
+        server = self.client.post(
+            "/api/servers", headers=self.auth(token), json={"name": "Friends"}
+        ).json()
+        with self.app.state.database.connect() as connection:
+            channel = connection.execute(
+                "SELECT id FROM channels WHERE server_id = ?", (server["id"],)
+            ).fetchone()
+            connection.execute(
+                """
+                INSERT INTO messages (channel_id, author_id, content, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (channel["id"], user["id"], "hello", "now"),
+            )
+
+        console, output = self.operations_console()
+        console.onecmd("deleteallservers")
+        self.assertIn("Deletion cancelled.", output.getvalue())
+        console.onecmd("deleteallservers --yes")
+
+        with self.app.state.database.connect() as connection:
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM users").fetchone()[0], 1
+            )
+            for table in ("chat_servers", "channels", "memberships", "messages"):
+                self.assertEqual(
+                    connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0],
+                    0,
+                )
+        self.assertIn("Deleted 1 chat servers", output.getvalue())
+
+    def test_console_deletes_user_and_owned_data_and_closes_connections(self):
+        host_token, _ = self.register("host_user")
+        deleted_token, deleted_user = self.register("deleted_user")
+        shared_server = self.client.post(
+            "/api/servers",
+            headers=self.auth(host_token),
+            json={"name": "Shared"},
+        ).json()
+        self.client.post(
+            "/api/servers/join",
+            headers=self.auth(deleted_token),
+            json={"invite_code": shared_server["invite_code"]},
+        )
+        owned_server = self.client.post(
+            "/api/servers",
+            headers=self.auth(deleted_token),
+            json={"name": "Owned"},
+        ).json()
+        with self.app.state.database.connect() as connection:
+            owned_channel = connection.execute(
+                "SELECT id FROM channels WHERE server_id = ?", (owned_server["id"],)
+            ).fetchone()
+            connection.execute(
+                """
+                INSERT INTO messages (channel_id, author_id, content, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    owned_channel["id"],
+                    deleted_user["id"],
+                    "owned message",
+                    "now",
+                ),
+            )
+        shared_channel = self.client.get(
+            f"/api/servers/{shared_server['id']}/channels",
+            headers=self.auth(deleted_token),
+        ).json()[0]
+
+        console, _ = self.operations_console()
+        with self.client.websocket_connect(
+            f"/api/servers/{shared_server['id']}/channels/{shared_channel['id']}/ws"
+        ) as websocket:
+            websocket.send_json({"type": "authenticate", "token": deleted_token})
+            websocket.receive_json()
+            console.onecmd("deleteuser deleted_user --yes")
+            with self.assertRaises(WebSocketDisconnect) as disconnect:
+                websocket.receive_json()
+            self.assertEqual(disconnect.exception.code, 4404)
+
+        with self.app.state.database.connect() as connection:
+            self.assertIsNone(
+                connection.execute(
+                    "SELECT id FROM users WHERE id = ?", (deleted_user["id"],)
+                ).fetchone()
+            )
+            self.assertIsNone(
+                connection.execute(
+                    "SELECT id FROM chat_servers WHERE id = ?", (owned_server["id"],)
+                ).fetchone()
+            )
+            self.assertIsNotNone(
+                connection.execute(
+                    "SELECT id FROM chat_servers WHERE id = ?", (shared_server["id"],)
+                ).fetchone()
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM messages WHERE channel_id = ?",
+                    (owned_channel["id"],),
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM memberships WHERE user_id = ?",
+                    (deleted_user["id"],),
+                ).fetchone()[0],
+                0,
+            )
+
+    def test_console_deletes_channel_messages_and_closes_connections(self):
+        token, user = self.register("host_user")
+        server = self.client.post(
+            "/api/servers", headers=self.auth(token), json={"name": "Chat"}
+        ).json()
+        channel = self.client.post(
+            f"/api/servers/{server['id']}/channels",
+            headers=self.auth(token),
+            json={"name": "temporary"},
+        ).json()
+        with self.app.state.database.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO messages (channel_id, author_id, content, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (channel["id"], user["id"], "temporary message", "now"),
+            )
+
+        console, _ = self.operations_console()
+        with self.client.websocket_connect(
+            f"/api/servers/{server['id']}/channels/{channel['id']}/ws"
+        ) as websocket:
+            websocket.send_json({"type": "authenticate", "token": token})
+            websocket.receive_json()
+            console.onecmd(
+                f"deletechannel {server['id']} {channel['id']} --yes"
+            )
+            with self.assertRaises(WebSocketDisconnect) as disconnect:
+                websocket.receive_json()
+            self.assertEqual(disconnect.exception.code, 4404)
+
+        with self.app.state.database.connect() as connection:
+            self.assertIsNone(
+                connection.execute(
+                    "SELECT id FROM channels WHERE id = ?", (channel["id"],)
+                ).fetchone()
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM messages WHERE channel_id = ?",
+                    (channel["id"],),
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM channels WHERE server_id = ?",
+                    (server["id"],),
+                ).fetchone()[0],
+                1,
+            )
 
     def test_console_reports_when_listen_port_is_already_in_use(self):
         listener = socket.socket()

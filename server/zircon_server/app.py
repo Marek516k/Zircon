@@ -26,17 +26,17 @@ USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,32}$")
 bearer_scheme = HTTPBearer(auto_error=False)
 
 class Credentials(BaseModel):
-    username: str = Field(min_length=3, max_length=32)
-    password: str = Field(min_length=8, max_length=256)
+    username: str = Field(min_length=3, max_length=16)
+    password: str = Field(min_length=6, max_length=32)
 
 class ChatServerInput(BaseModel):
-    name: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=32)
 
 class JoinServerInput(BaseModel):
-    invite_code: str = Field(min_length=1, max_length=128)
+    invite_code: str = Field(min_length=1, max_length=64)
 
 class ChannelInput(BaseModel):
-    name: str = Field(min_length=1, max_length=50)
+    name: str = Field(min_length=1, max_length=16)
 
 def _public_user(user) -> dict:
     return {"id": user["id"], "username": user["username"]}
@@ -67,6 +67,7 @@ def create_app(
     app.state.database = database
     app.state.secret_key = resolved_secret
     app.state.channel_connections = {}
+    app.state.user_connections = {}
     app.state.connections_lock = asyncio.Lock()
     app.state.event_loop = None
     app.state.metrics = ServerMetrics()
@@ -119,7 +120,7 @@ def create_app(
         if not USERNAME_PATTERN.fullmatch(username):
             raise HTTPException(
                 status_code=422,
-                detail="Username must be 3-32 letters, numbers, underscores, or hyphens.",
+                detail="Username must be 3-16 letters, numbers, underscores, or hyphens.",
             )
         try:
             with database.connect() as connection:
@@ -336,6 +337,7 @@ def create_app(
         app.state.event_loop = asyncio.get_running_loop()
         async with app.state.connections_lock:
             app.state.channel_connections.setdefault(channel_id, set()).add(websocket)
+            app.state.user_connections.setdefault(user_id, set()).add(websocket)
         app.state.metrics.user_connected(user_id, user["username"])
         try:
             await websocket.send_json(
@@ -370,6 +372,7 @@ def create_app(
         finally:
             async with app.state.connections_lock:
                 app.state.channel_connections.get(channel_id, set()).discard(websocket)
+                app.state.user_connections.get(user_id, set()).discard(websocket)
             app.state.metrics.user_disconnected(user_id)
 
     return app

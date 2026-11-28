@@ -26,6 +26,24 @@ async def _notify_server_deleted(app: FastAPI, channel_ids: list[int]) -> None:
         except (WebSocketDisconnect, RuntimeError):
             pass
 
+async def _close_deleted_resource_connections(
+    app: FastAPI,
+    channel_ids: list[int],
+    user_ids: tuple[int, ...],
+    reason: str,
+) -> None:
+    async with app.state.connections_lock:
+        connections = set()
+        for channel_id in channel_ids:
+            connections.update(app.state.channel_connections.get(channel_id, set()))
+        for user_id in user_ids:
+            connections.update(app.state.user_connections.get(user_id, set()))
+    for websocket in connections:
+        try:
+            await websocket.close(code=4404, reason=reason)
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+
 class OperationsConsole(cmd.Cmd):
     intro = "Zircon operations console. Type help for commands."
     prompt = "zircon> "
@@ -102,6 +120,68 @@ class OperationsConsole(cmd.Cmd):
             self._write(
                 f"#{server['id']} {server['name']} | owner: {server['owner']} | "
                 f"members: {server['members']} | created: {server['created_at']}"
+            )
+
+    def do_users(self, _argument: str) -> None:
+        """users: list accounts and the number of chat servers they own."""
+        with self.app.state.database.connect() as connection:
+            users = connection.execute(
+                """
+                SELECT users.id, users.username, users.created_at,
+                       (SELECT COUNT(*) FROM chat_servers
+                        WHERE chat_servers.owner_id = users.id) AS owned_servers
+                FROM users
+                ORDER BY users.id
+                """
+            ).fetchall()
+        if not users:
+            self._write("No accounts have been created.")
+            return
+        for user in users:
+            self._write(
+                f"#{user['id']} {user['username']} | "
+                f"owned servers: {user['owned_servers']} | "
+                f"created: {user['created_at']}"
+            )
+
+    def do_channels(self, argument: str) -> None:
+        """channels <server-id>: list channels and message counts for a chat server."""
+        try:
+            parts = shlex.split(argument)
+            if len(parts) != 1:
+                raise ValueError
+            server_id = int(parts[0])
+            if server_id < 1:
+                raise ValueError
+        except ValueError:
+            self._write("Usage: channels <server-id>")
+            return
+
+        with self.app.state.database.connect() as connection:
+            server = connection.execute(
+                "SELECT name FROM chat_servers WHERE id = ?", (server_id,)
+            ).fetchone()
+            channels = connection.execute(
+                """
+                SELECT channels.id, channels.name,
+                       (SELECT COUNT(*) FROM messages
+                        WHERE messages.channel_id = channels.id) AS messages
+                FROM channels
+                WHERE channels.server_id = ?
+                ORDER BY channels.id
+                """,
+                (server_id,),
+            ).fetchall()
+        if server is None:
+            self._write(f"Chat server #{server_id} does not exist.")
+            return
+        if not channels:
+            self._write(f"Chat server #{server_id} ({server['name']}) has no channels.")
+            return
+        for channel in channels:
+            self._write(
+                f"#{channel['id']} {channel['name']} | "
+                f"messages: {channel['messages']}"
             )
 
     def do_connected(self, _argument: str) -> None:
@@ -228,6 +308,213 @@ class OperationsConsole(cmd.Cmd):
             f"Chat server {server_id} deleted from console."
         )
         self._write(f"Deleted chat server #{server_id} and its data.")
+
+    def do_deleteallservers(self, argument: str) -> None:
+        """deleteallservers [--yes]: delete every chat server and its data."""
+        try:
+            parts = shlex.split(argument)
+            if len(parts) > 1 or (parts and parts[0] != "--yes"):
+                raise ValueError
+        except ValueError:
+            self._write("Usage: deleteallservers [--yes]")
+            return
+
+        with self.app.state.database.connect() as connection:
+            server_ids = [
+                row["id"]
+                for row in connection.execute("SELECT id FROM chat_servers")
+            ]
+            channel_ids = [
+                row["id"]
+                for row in connection.execute("SELECT id FROM channels")
+            ]
+        if not server_ids:
+            self._write("No chat servers exist.")
+            return
+        if not parts:
+            self._write(
+                f"Delete all {len(server_ids)} chat servers and all their data? [y/N] "
+            )
+            if self.stdin.readline().strip().lower() not in ("y", "yes"):
+                self._write("Deletion cancelled.")
+                return
+
+        loop = self.app.state.event_loop
+        if loop is not None and loop.is_running() and channel_ids:
+            future = asyncio.run_coroutine_threadsafe(
+                _notify_server_deleted(self.app, channel_ids), loop
+            )
+            try:
+                future.result(timeout=5)
+            except TimeoutError:
+                self._write("Could not close active connections; servers were not deleted.")
+                return
+            except RuntimeError as error:
+                self._write(f"Could not close active connections: {error}")
+                return
+
+        try:
+            deleted = self.app.state.database.delete_all_chat_servers()
+        except sqlite3.Error as error:
+            self._write(f"Could not delete chat servers: {error}")
+            return
+        self.app.state.metrics.record_event(
+            f"All {deleted} chat servers deleted from console."
+        )
+        self._write(f"Deleted {deleted} chat servers and their data.")
+
+    def do_deleteuser(self, argument: str) -> None:
+        """deleteuser <username> [--yes]: delete an account and its owned data."""
+        try:
+            parts = shlex.split(argument)
+            if len(parts) not in (1, 2) or (
+                len(parts) == 2 and parts[1] != "--yes"
+            ):
+                raise ValueError
+        except ValueError:
+            self._write("Usage: deleteuser <username> [--yes]")
+            return
+        username = parts[0]
+
+        with self.app.state.database.connect() as connection:
+            user = connection.execute(
+                "SELECT id, username FROM users WHERE username = ?", (username,)
+            ).fetchone()
+            if user is not None:
+                channel_ids = [
+                    row["id"]
+                    for row in connection.execute(
+                        """
+                        SELECT channels.id
+                        FROM channels
+                        JOIN chat_servers ON chat_servers.id = channels.server_id
+                        WHERE chat_servers.owner_id = ?
+                        """,
+                        (user["id"],),
+                    )
+                ]
+                owned_server_count = connection.execute(
+                    "SELECT COUNT(*) FROM chat_servers WHERE owner_id = ?",
+                    (user["id"],),
+                ).fetchone()[0]
+        if user is None:
+            self._write(f"No account exists for {username!r}.")
+            return
+        if len(parts) != 2:
+            self._write(
+                f"Delete account {user['username']!r} and its data, including "
+                f"{owned_server_count} owned chat server(s)? [y/N] "
+            )
+            if self.stdin.readline().strip().lower() not in ("y", "yes"):
+                self._write("Deletion cancelled.")
+                return
+
+        loop = self.app.state.event_loop
+        if loop is not None and loop.is_running():
+            future = asyncio.run_coroutine_threadsafe(
+                _close_deleted_resource_connections(
+                    self.app,
+                    channel_ids,
+                    (user["id"],),
+                    "This account or its chat server was deleted.",
+                ),
+                loop,
+            )
+            try:
+                future.result(timeout=5)
+            except TimeoutError:
+                self._write("Could not close active connections; account was not deleted.")
+                return
+            except RuntimeError as error:
+                self._write(f"Could not close active connections: {error}")
+                return
+
+        try:
+            deleted = self.app.state.database.delete_user(user["id"])
+        except sqlite3.Error as error:
+            self._write(f"Could not delete account: {error}")
+            return
+        if not deleted:
+            self._write(f"Account {user['username']!r} no longer exists.")
+            return
+        self.app.state.metrics.record_event(
+            f"Account {user['username']} deleted from console."
+        )
+        self._write(f"Deleted account {user['username']!r} and its data.")
+
+    def do_deletechannel(self, argument: str) -> None:
+        """deletechannel <server-id> <channel-id> [--yes]: delete a channel and messages."""
+        try:
+            parts = shlex.split(argument)
+            if len(parts) not in (2, 3) or (
+                len(parts) == 3 and parts[2] != "--yes"
+            ):
+                raise ValueError
+            server_id, channel_id = int(parts[0]), int(parts[1])
+            if server_id < 1 or channel_id < 1:
+                raise ValueError
+        except ValueError:
+            self._write("Usage: deletechannel <server-id> <channel-id> [--yes]")
+            return
+
+        with self.app.state.database.connect() as connection:
+            channel = connection.execute(
+                """
+                SELECT channels.id, channels.name, chat_servers.name AS server_name
+                FROM channels
+                JOIN chat_servers ON chat_servers.id = channels.server_id
+                WHERE channels.id = ? AND channels.server_id = ?
+                """,
+                (channel_id, server_id),
+            ).fetchone()
+            if channel is not None:
+                message_count = connection.execute(
+                    "SELECT COUNT(*) FROM messages WHERE channel_id = ?",
+                    (channel_id,),
+                ).fetchone()[0]
+        if channel is None:
+            self._write(
+                f"Channel #{channel_id} does not exist in chat server #{server_id}."
+            )
+            return
+        if len(parts) != 3:
+            self._write(
+                f"Delete channel #{channel_id} ({channel['name']}) from "
+                f"{channel['server_name']!r} and its {message_count} message(s)? [y/N] "
+            )
+            if self.stdin.readline().strip().lower() not in ("y", "yes"):
+                self._write("Deletion cancelled.")
+                return
+
+        loop = self.app.state.event_loop
+        if loop is not None and loop.is_running():
+            future = asyncio.run_coroutine_threadsafe(
+                _close_deleted_resource_connections(
+                    self.app, [channel_id], (), "This channel was deleted."
+                ),
+                loop,
+            )
+            try:
+                future.result(timeout=5)
+            except TimeoutError:
+                self._write("Could not close active connections; channel was not deleted.")
+                return
+            except RuntimeError as error:
+                self._write(f"Could not close active connections: {error}")
+                return
+
+        try:
+            deleted = self.app.state.database.delete_channel(server_id, channel_id)
+        except sqlite3.Error as error:
+            self._write(f"Could not delete channel: {error}")
+            return
+        if not deleted:
+            self._write(f"Channel #{channel_id} no longer exists.")
+            return
+        self.app.state.metrics.record_event(
+            f"Channel {channel_id} deleted from console."
+        )
+        self._write(f"Deleted channel #{channel_id} and its messages.")
 
     def do_exit(self, _argument: str) -> bool:
         """exit: stop the API and close this console."""

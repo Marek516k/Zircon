@@ -41,7 +41,7 @@
             </div>
             <form class="message-form" id="message-form">
                 <label class="visually-hidden" for="message-input">Write a message</label>
-                <input id="message-input" name="content" type="text" maxlength="4000" placeholder="Choose a channel to start chatting..." autocomplete="off" disabled>
+                <input id="message-input" name="content" type="text" maxlength="2000" placeholder="Choose a channel to start chatting..." autocomplete="off" disabled>
                 <button type="submit" id="send-button" disabled>Send</button>
             </form>
         </section>
@@ -51,14 +51,14 @@
         <form class="dialog-form" id="create-server-form">
             <h2>Create a server</h2>
             <label for="new-server-name">Server name</label>
-            <input id="new-server-name" name="name" type="text" maxlength="64" required placeholder="Friends">
+            <input id="new-server-name" name="name" type="text" maxlength="16" required placeholder="Friends">
             <button type="submit">Create server</button>
             <p class="dialog-message" id="create-server-message" role="status"></p>
         </form>
         <form class="dialog-form" id="join-server-form">
             <h2>Join a server</h2>
             <label for="invite-code">Invite code</label>
-            <input id="invite-code" name="invite_code" type="text" maxlength="128" required placeholder="Paste an invite code">
+            <input id="invite-code" name="invite_code" type="text" maxlength="64" required placeholder="Paste an invite code">
             <button type="submit">Join server</button>
             <p class="dialog-message" id="join-server-message" role="status"></p>
         </form>
@@ -69,7 +69,7 @@
         <form class="dialog-form" id="create-channel-form">
             <h2>Create a channel</h2>
             <label for="new-channel-name">Channel name</label>
-            <input id="new-channel-name" name="name" type="text" maxlength="50" required placeholder="general">
+            <input id="new-channel-name" name="name" type="text" maxlength="16" required placeholder="general">
             <button type="submit">Create channel</button>
             <p class="dialog-message" id="create-channel-message" role="status"></p>
         </form>

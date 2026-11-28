@@ -43,7 +43,7 @@ input:disabled {
 #neutralinoapp {
     display: grid;
     width: min(100%, 1500px);
-    min-height: 100vh;
+    height: 100vh;
     grid-template-columns: 76px 250px minmax(0, 1fr);
     margin: 0 auto;
     padding: 18px;
@@ -75,6 +75,7 @@ input:disabled {
     flex: 1;
     flex-direction: column;
     align-items: center;
+    min-height: 0;
     overflow-y: auto;
     gap: 9px;
 }
@@ -158,6 +159,7 @@ input:disabled {
     display: flex;
     flex: 1;
     flex-direction: column;
+    min-height: 0;
     overflow-y: auto;
     padding: 12px 9px;
     gap: 4px;
@@ -421,7 +423,7 @@ input:disabled {
 
 @media (max-width: 740px) {
     #neutralinoapp {
-        min-height: 100dvh;
+        height: 100dvh;
         grid-template-columns: 58px minmax(120px, 185px) minmax(0, 1fr);
         padding: 8px;
         gap: 7px;
