@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "$(uname -s)" != Linux* ]]; then
+    echo "Build ZirconServer on Linux; PyInstaller does not cross-compile." >&2
+    exit 1
+fi
+
+server_directory="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+cd "$server_directory"
+
+build_environment="$server_directory/.build-venv"
+build_python="$build_environment/bin/python"
+if [[ ! -x "$build_python" ]]; then
+    python3 -m venv "$build_environment"
+fi
+
+"$build_python" -m pip install -r requirements-build.txt
+
+output_directory="$server_directory/dist"
+build_directory="$server_directory/.build"
+"$build_python" -m PyInstaller \
+    --clean \
+    --noconfirm \
+    --onefile \
+    --console \
+    --name ZirconServer \
+    --distpath "$output_directory" \
+    --workpath "$build_directory/pyinstaller" \
+    --specpath "$build_directory" \
+    --collect-all uvicorn \
+    --collect-all websockets \
+    "$server_directory/console_launcher.py"
+
+echo "Built console-enabled server: $output_directory/ZirconServer"

@@ -6,16 +6,23 @@ from pathlib import Path
 from zircon_server.console import run_console
 
 
+def _data_directory() -> Path:
+    if sys.platform == "win32":
+        local_app_data = os.environ.get("LOCALAPPDATA") or str(
+            Path.home() / "AppData" / "Local"
+        )
+        return Path(local_app_data) / "ZirconServer"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "ZirconServer"
+    data_home = os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share"))
+    return Path(data_home) / "ZirconServer"
+
+
 def _configure_frozen_data() -> None:
     if not getattr(sys, "frozen", False):
         return
 
-    local_app_data = os.environ.get("LOCALAPPDATA")
-    data_directory = (
-        Path(local_app_data)
-        if local_app_data
-        else Path.home() / "AppData" / "Local"
-    ) / "ZirconServer"
+    data_directory = _data_directory()
     data_directory.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("ZIRCON_DATABASE", str(data_directory / "zircon.sqlite3"))
 

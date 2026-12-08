@@ -10,6 +10,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from console_launcher import _data_directory
 from zircon_server.app import create_app
 from zircon_server.console import OperationsConsole
 from zircon_server.console import run_console
@@ -28,6 +29,15 @@ class ChatServerApiTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp_dir.cleanup()
+
+    def test_linux_build_uses_xdg_data_directory(self):
+        data_home = str(Path(self.temp_dir.name) / "xdg-data")
+        with patch("sys.platform", "linux"), patch.dict(
+            os.environ, {"XDG_DATA_HOME": data_home}
+        ):
+            self.assertEqual(
+                _data_directory(), Path(data_home) / "ZirconServer"
+            )
 
     def register(self, username: str) -> tuple[str, dict]:
         response = self.client.post(

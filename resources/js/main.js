@@ -442,6 +442,7 @@ document.getElementById("create-channel-form").addEventListener("submit", async(
     if (!state.selectedServer) {
         return;
     }
+    const serverId = state.selectedServer.id;
     const form = event.currentTarget;
     const button = form.querySelector('button[type="submit"]');
     const message = document.getElementById("create-channel-message");
@@ -449,19 +450,22 @@ document.getElementById("create-channel-form").addEventListener("submit", async(
     message.textContent = "";
     try {
         const channel = await apiRequest(
-            `/servers/${state.selectedServer.id}/channels`, {
+            `/servers/${serverId}/channels`, {
                 method: "POST",
                 body: JSON.stringify({ name: form.elements.name.value.trim() })
             }
         );
-        const channels = await apiRequest(
-            `/servers/${state.selectedServer.id}/channels`
-        );
-        state.channels = channels;
-        renderChannels(channels);
+        if (state.selectedServer && state.selectedServer.id === serverId) {
+            state.channels = [...state.channels, channel].sort(
+                (left, right) => left.id - right.id
+            );
+            renderChannels(state.channels);
+        }
         form.reset();
         document.getElementById("channel-dialog").close();
-        await selectChannel(channel);
+        if (state.selectedServer && state.selectedServer.id === serverId) {
+            await selectChannel(channel);
+        }
     } catch (error) {
         message.textContent = error.message;
     } finally {
