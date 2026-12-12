@@ -5,7 +5,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Zircon</title>
-    <link rel="stylesheet" href="main.css?v=1">
+    <link rel="stylesheet" href="main.css?v=2">
 </head>
 
 <body>
@@ -42,6 +42,9 @@
             <form class="message-form" id="message-form">
                 <label class="visually-hidden" for="message-input">Write a message</label>
                 <input id="message-input" name="content" type="text" maxlength="2000" placeholder="Choose a channel to start chatting..." autocomplete="off" disabled>
+                <input class="visually-hidden" id="attachment-input" type="file" disabled>
+                <label class="attachment-button" for="attachment-input" aria-label="Choose a file to attach" title="Choose a file to attach">+</label>
+                <span class="attachment-name" id="attachment-name" aria-live="polite"></span>
                 <button type="submit" id="send-button" disabled>Send</button>
             </form>
         </section>
@@ -77,7 +80,7 @@
     </dialog>
 
     <script src="js/neutralino.js"></script>
-    <script src="js/main.js?v=2"></script>
+    <script src="js/main.js?v=3"></script>
 
 </body>
 

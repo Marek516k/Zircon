@@ -292,6 +292,22 @@ input:disabled {
     white-space: pre-wrap;
 }
 
+.attachment-link {
+    max-width: 100%;
+    margin-top: 7px;
+    overflow-wrap: anywhere;
+    border: 1px solid #dfe6df;
+    border-radius: 6px;
+    padding: 7px 10px;
+    color: #286153;
+    background: #f3f7f3;
+    text-align: left;
+}
+
+.attachment-link:hover {
+    background: #eaf1eb;
+}
+
 .message-form {
     display: flex;
     margin: 0 16px 16px;
@@ -326,6 +342,45 @@ input:disabled {
     color: #fff;
     background: #286153;
     font-weight: 700;
+}
+
+.attachment-button {
+    display: grid;
+    width: 36px;
+    height: 36px;
+    flex: 0 0 auto;
+    place-items: center;
+    align-self: center;
+    border-radius: 7px;
+    color: #315d50;
+    background: #edf3ee;
+    font-size: 1.4rem;
+    cursor: pointer;
+}
+
+.attachment-button:hover {
+    background: #deebe2;
+}
+
+.message-form input[type="file"]:focus + .attachment-button {
+    outline: 2px solid #438575;
+    outline-offset: 2px;
+}
+
+.attachment-name {
+    max-width: 20%;
+    align-self: center;
+    overflow: hidden;
+    color: #68766f;
+    font-size: 0.75rem;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.message-form input[type="file"]:disabled + .attachment-button {
+    cursor: not-allowed;
+    opacity: 0.55;
+    pointer-events: none;
 }
 
 .message-form button {
@@ -532,5 +587,13 @@ input:disabled {
     .message-form button {
         padding-inline: 9px;
         font-size: 0.8rem;
+    }
+    .attachment-button {
+        width: 30px;
+        height: 30px;
+    }
+    .attachment-name {
+        max-width: 18%;
+        font-size: 0.65rem;
     }
 }

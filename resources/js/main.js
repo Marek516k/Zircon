@@ -18,6 +18,8 @@ const connectionStatus = document.getElementById("connection-status");
 const messageList = document.getElementById("message-list");
 const messageForm = document.getElementById("message-form");
 const messageInput = document.getElementById("message-input");
+const attachmentInput = document.getElementById("attachment-input");
+const attachmentName = document.getElementById("attachment-name");
 const sendButton = document.getElementById("send-button");
 const chatNotice = document.getElementById("chat-notice");
 const noticeTimer = { id: null };
@@ -30,6 +32,7 @@ const state = {
     websocket: null,
     reconnectTimer: null,
     selectionVersion: 0,
+    maxFileSizeMb: 10,
     messages: new Map()
 };
 
@@ -59,14 +62,16 @@ function showNotice(message) {
     }
 }
 
-async function apiRequest(path, options = {}) {
+async function authorizedFetch(path, options = {}) {
     let response;
     try {
         response = await fetch(`${apiUrl}/api${path}`, {
             ...options,
             headers: {
                 Authorization: `Bearer ${accessToken}`,
-                ...(options.body ? { "Content-Type": "application/json" } : {}),
+                ...(options.body && !(options.body instanceof FormData) ?
+                    { "Content-Type": "application/json" } :
+                    {}),
                 ...options.headers
             }
         });
@@ -74,12 +79,6 @@ async function apiRequest(path, options = {}) {
         throw new Error("Could not reach the chat server. Check your connection.");
     }
 
-    let data;
-    try {
-        data = await response.json();
-    } catch (error) {
-        data = null;
-    }
     if (response.status === 401) {
         localStorage.removeItem(TOKEN_KEY);
         localStorage.removeItem(USER_KEY);
@@ -87,18 +86,40 @@ async function apiRequest(path, options = {}) {
         throw new Error("Your session expired. Please sign in again.");
     }
     if (!response.ok) {
+        let data;
+        try {
+            data = await response.json();
+        } catch (error) {
+            data = null;
+        }
         throw new Error(
             typeof data === "object" && data !== null && typeof data.detail === "string" ?
             data.detail :
             "The request failed."
         );
     }
+    return response;
+}
+
+async function apiRequest(path, options = {}) {
+    const response = await authorizedFetch(path, options);
+    let data;
+    try {
+        data = await response.json();
+    } catch (error) {
+        data = null;
+    }
     return data;
 }
 
 async function startApp() {
     try {
-        state.servers = await apiRequest("/servers");
+        const [settings, servers] = await Promise.all([
+            apiRequest("/settings"),
+            apiRequest("/servers")
+        ]);
+        state.maxFileSizeMb = settings.max_file_size_mb;
+        state.servers = servers;
         renderServers();
         if (state.servers.length) {
             await selectServer(state.servers[0]);
@@ -141,6 +162,7 @@ async function selectServer(server) {
     channelHeading.textContent = "Choose a channel";
     connectionStatus.textContent = "Loading channels...";
     messageInput.disabled = true;
+    attachmentInput.disabled = true;
     sendButton.disabled = true;
     document.getElementById("open-channel-dialog").disabled = false;
     renderServers();
@@ -191,6 +213,7 @@ async function selectChannel(channel) {
     channelHeading.textContent = `# ${channel.name}`;
     connectionStatus.textContent = "Loading messages...";
     messageInput.disabled = false;
+    attachmentInput.disabled = false;
     sendButton.disabled = false;
     messageInput.placeholder = `Message #${channel.name}`;
     setEmptyState("No messages yet. Start the conversation.");
@@ -227,6 +250,7 @@ function setEmptyState(message) {
 function renderMessages() {
     const shouldScroll = messageList.scrollHeight - messageList.scrollTop -
         messageList.clientHeight < 80;
+    const serverId = state.selectedServer && state.selectedServer.id;
     const messages = Array.from(state.messages.values())
         .sort((left, right) => left.id - right.id);
     messageList.replaceChildren();
@@ -248,15 +272,55 @@ function renderMessages() {
         time.textContent = Number.isNaN(date.getTime()) ?
             "" :
             date.toLocaleString([], { dateStyle: "short", timeStyle: "short" });
-        const content = document.createElement("p");
-        content.textContent = message.content;
         header.append(author, time);
-        article.append(header, content);
+        article.append(header);
+        if (message.content) {
+            const content = document.createElement("p");
+            content.textContent = message.content;
+            article.append(content);
+        }
+        if (message.file_name) {
+            const attachment = document.createElement("button");
+            attachment.type = "button";
+            attachment.className = "attachment-link";
+            attachment.textContent =
+                `Download ${message.file_name} (${formatFileSize(message.file_size)})`;
+            attachment.addEventListener("click", () => {
+                void downloadAttachment(message, serverId)
+                    .catch((error) => showNotice(error.message));
+            });
+            article.append(attachment);
+        }
         messageList.append(article);
     }
     if (shouldScroll) {
         messageList.scrollTop = messageList.scrollHeight;
     }
+}
+
+function formatFileSize(bytes) {
+    if (bytes < 1024) {
+        return `${bytes} bytes`;
+    }
+    if (bytes < 1024 * 1024) {
+        return `${(bytes / 1024).toFixed(1)} KB`;
+    }
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function downloadAttachment(message, serverId) {
+    const path =
+        `/servers/${serverId}` +
+        `/channels/${message.channel_id}/messages/${message.id}/file`;
+    const response = await authorizedFetch(path);
+    const objectUrl = URL.createObjectURL(await response.blob());
+    const link = document.createElement("a");
+    link.href = objectUrl;
+    link.download = message.file_name;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 }
 
 function connectWebSocket(serverId, channelId) {
@@ -363,9 +427,49 @@ function disconnectWebSocket() {
     }
 }
 
-messageForm.addEventListener("submit", (event) => {
+messageForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     const content = messageInput.value.trim();
+    const file = attachmentInput.files[0];
+    if (file) {
+        if (!state.selectedServer || !state.selectedChannel) {
+            showNotice("Choose a channel before sending a file.");
+            return;
+        }
+        const serverId = state.selectedServer.id;
+        const channelId = state.selectedChannel.id;
+        const formData = new FormData();
+        formData.append("file", file);
+        formData.append("content", content);
+        sendButton.disabled = true;
+        attachmentInput.disabled = true;
+        try {
+            const settings = await apiRequest("/settings");
+            state.maxFileSizeMb = settings.max_file_size_mb;
+            if (file.size > state.maxFileSizeMb * 1024 * 1024) {
+                showNotice(`Files cannot exceed ${state.maxFileSizeMb} MB.`);
+                return;
+            }
+            const message = await apiRequest(
+                `/servers/${serverId}/channels/${channelId}/files`,
+                { method: "POST", body: formData }
+            );
+            if (state.selectedServer && state.selectedServer.id === serverId &&
+                state.selectedChannel && state.selectedChannel.id === channelId) {
+                state.messages.set(message.id, message);
+                renderMessages();
+            }
+            messageInput.value = "";
+            attachmentInput.value = "";
+            attachmentName.textContent = "";
+        } catch (error) {
+            showNotice(error.message);
+        } finally {
+            sendButton.disabled = !state.selectedChannel;
+            attachmentInput.disabled = !state.selectedChannel;
+        }
+        return;
+    }
     if (!content || state.websocket && state.websocket.readyState !== WebSocket.OPEN) {
         if (content) {
             showNotice("Wait for the chat connection before sending a message.");
@@ -374,6 +478,11 @@ messageForm.addEventListener("submit", (event) => {
     }
     state.websocket.send(JSON.stringify({ content }));
     messageInput.value = "";
+});
+
+attachmentInput.addEventListener("change", () => {
+    const file = attachmentInput.files[0];
+    attachmentName.textContent = file ? file.name : "";
 });
 
 document.getElementById("open-server-dialog").addEventListener("click", () => {

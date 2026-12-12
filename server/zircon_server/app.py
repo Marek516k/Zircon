@@ -1,12 +1,27 @@
 import asyncio
 import logging
+import math
+import mimetypes
 import os
 import re
 import secrets
 import sqlite3
-
+from datetime import datetime, timezone
 from pathlib import Path
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket
+from urllib.parse import quote
+
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+    WebSocket,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
@@ -110,6 +125,35 @@ def create_app(
         if not database.get_membership(server_id, user_id):
             raise HTTPException(status_code=404, detail="Chat server not found.")
 
+    def message_policy_error(
+        author_id: int, server_id: int, content: str
+    ) -> tuple[int, str] | None:
+        settings = database.get_settings()
+        if len(content) > 4000:
+            return 422, "Messages cannot exceed 4000 characters."
+        word_count = len(content.split())
+        if word_count > settings["message_word_limit"]:
+            return (
+                422,
+                "Messages cannot exceed "
+                f"{settings['message_word_limit']} words.",
+            )
+        cooldown = settings["message_cooldown_seconds"]
+        if cooldown:
+            latest_message_at = database.get_latest_message_at(author_id, server_id)
+            if latest_message_at:
+                last_sent = datetime.fromisoformat(latest_message_at)
+                elapsed = (datetime.now(timezone.utc) - last_sent).total_seconds()
+                remaining = cooldown - elapsed
+                if remaining > 0:
+                    seconds = math.ceil(remaining)
+                    return (
+                        429,
+                        f"Message cooldown active. Try again in {seconds} "
+                        f"second{'s' if seconds != 1 else ''}.",
+                    )
+        return None
+
     @app.get("/health")
     def health() -> dict:
         return {"status": "ok"}
@@ -163,6 +207,10 @@ def create_app(
     @app.get("/api/me")
     def me(user: dict = Depends(current_user)) -> dict:
         return user
+
+    @app.get("/api/settings")
+    def get_settings(user: dict = Depends(current_user)) -> dict:
+        return database.get_settings()
 
     @app.get("/api/servers")
     def list_servers(user: dict = Depends(current_user)) -> list[dict]:
@@ -277,10 +325,12 @@ def create_app(
                 """
                 SELECT messages.id, messages.channel_id, messages.author_id,
                        users.username AS author_username, messages.content,
-                       messages.created_at
+                       messages.created_at, attachments.file_name,
+                       attachments.file_size
                 FROM messages
                 JOIN channels ON channels.id = messages.channel_id
                 JOIN users ON users.id = messages.author_id
+                LEFT JOIN attachments ON attachments.message_id = messages.id
                 WHERE channels.id = ? AND channels.server_id = ?
                 ORDER BY messages.id DESC
                 LIMIT ?
@@ -288,6 +338,109 @@ def create_app(
                 (channel_id, server_id, limit),
             ).fetchall()
         return [dict(message) for message in reversed(messages)]
+
+    @app.post(
+        "/api/servers/{server_id}/channels/{channel_id}/files", status_code=201
+    )
+    async def upload_file(
+        server_id: int,
+        channel_id: int,
+        file: UploadFile = File(...),
+        content: str = Form(default=""),
+        user: dict = Depends(current_user),
+    ) -> dict:
+        require_membership(server_id, user["id"])
+        with database.connect() as connection:
+            channel = connection.execute(
+                "SELECT id FROM channels WHERE id = ? AND server_id = ?",
+                (channel_id, server_id),
+            ).fetchone()
+        if channel is None:
+            raise HTTPException(status_code=404, detail="Channel not found.")
+
+        raw_content = content
+        if not content.strip() and not file.filename:
+            raise HTTPException(status_code=422, detail="Choose a file to send.")
+        policy_error = message_policy_error(user["id"], server_id, raw_content)
+        if policy_error:
+            raise HTTPException(status_code=policy_error[0], detail=policy_error[1])
+        content = content.strip()
+
+        file_name = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+        file_name = file_name.strip()[:255]
+        if not file_name:
+            raise HTTPException(status_code=422, detail="The file must have a name.")
+
+        max_file_size_mb = database.get_settings()["max_file_size_mb"]
+        max_bytes = max_file_size_mb * 1024 * 1024
+        file_data = bytearray()
+        try:
+            while chunk := await file.read(64 * 1024):
+                file_data.extend(chunk)
+                if len(file_data) > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Files cannot exceed {max_file_size_mb} MB.",
+                    )
+        finally:
+            await file.close()
+
+        policy_error = message_policy_error(user["id"], server_id, raw_content)
+        if policy_error:
+            raise HTTPException(status_code=policy_error[0], detail=policy_error[1])
+
+        try:
+            message = database.create_message(
+                channel_id,
+                user["id"],
+                content,
+                file_name=file_name,
+                content_type=mimetypes.guess_type(file_name)[0]
+                or "application/octet-stream",
+                file_data=bytes(file_data),
+            )
+        except sqlite3.IntegrityError:
+            raise HTTPException(
+                status_code=404, detail="Chat server or channel no longer exists."
+            )
+        app.state.metrics.message_sent(user["username"], channel_id)
+        await broadcast(channel_id, message)
+        return message
+
+    @app.get(
+        "/api/servers/{server_id}/channels/{channel_id}/messages/{message_id}/file"
+    )
+    def download_file(
+        server_id: int,
+        channel_id: int,
+        message_id: int,
+        user: dict = Depends(current_user),
+    ) -> Response:
+        require_membership(server_id, user["id"])
+        with database.connect() as connection:
+            message = connection.execute(
+                """
+                SELECT 1 FROM messages
+                JOIN channels ON channels.id = messages.channel_id
+                WHERE messages.id = ? AND channels.id = ?
+                  AND channels.server_id = ?
+                """,
+                (message_id, channel_id, server_id),
+            ).fetchone()
+        if message is None:
+            raise HTTPException(status_code=404, detail="File not found.")
+        attachment = database.get_attachment(message_id)
+        if attachment is None:
+            raise HTTPException(status_code=404, detail="File not found.")
+        filename = quote(attachment["file_name"], safe="")
+        return Response(
+            content=attachment["file_data"],
+            media_type=attachment["content_type"],
+            headers={
+                "Content-Disposition": f"attachment; filename*=UTF-8''{filename}",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     async def broadcast(channel_id: int, message: dict) -> None:
         async with app.state.connections_lock:
@@ -351,9 +504,10 @@ def create_app(
                         {"type": "error", "detail": "Message content cannot be empty."}
                     )
                     continue
-                if len(content) > 4000:
+                policy_error = message_policy_error(user_id, server_id, content)
+                if policy_error:
                     await websocket.send_json(
-                        {"type": "error", "detail": "Messages cannot exceed 4000 characters."}
+                        {"type": "error", "detail": policy_error[1]}
                     )
                     continue
                 try:

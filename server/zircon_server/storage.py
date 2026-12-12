@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Iterator
 
 def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 class Database:
     def __init__(self, path: str | Path):
@@ -64,6 +64,20 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS messages_channel_id_id
                     ON messages(channel_id, id DESC);
+                CREATE TABLE IF NOT EXISTS attachments (
+                    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                    file_name TEXT NOT NULL,
+                    content_type TEXT NOT NULL,
+                    file_data BLOB NOT NULL,
+                    file_size INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS server_settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    message_cooldown_seconds INTEGER NOT NULL DEFAULT 0,
+                    message_word_limit INTEGER NOT NULL DEFAULT 500,
+                    max_file_size_mb INTEGER NOT NULL DEFAULT 10
+                );
+                INSERT OR IGNORE INTO server_settings (id) VALUES (1);
                 """
             )
 
@@ -135,7 +149,53 @@ class Database:
             )
         return cursor.rowcount > 0
 
-    def create_message(self, channel_id: int, author_id: int, content: str) -> dict:
+    def get_settings(self) -> dict:
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT message_cooldown_seconds, message_word_limit, max_file_size_mb
+                FROM server_settings WHERE id = 1
+                """
+            ).fetchone()
+        return dict(row)
+
+    def update_setting(self, name: str, value: int) -> None:
+        columns = {
+            "message_cooldown_seconds",
+            "message_word_limit",
+            "max_file_size_mb",
+        }
+        if name not in columns:
+            raise ValueError(f"Unknown server setting: {name}")
+        with self.connect() as connection:
+            connection.execute(
+                f"UPDATE server_settings SET {name} = ? WHERE id = 1", (value,)
+            )
+
+    def get_latest_message_at(self, author_id: int, server_id: int) -> str | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT messages.created_at
+                FROM messages
+                JOIN channels ON channels.id = messages.channel_id
+                WHERE messages.author_id = ? AND channels.server_id = ?
+                ORDER BY messages.id DESC
+                LIMIT 1
+                """,
+                (author_id, server_id),
+            ).fetchone()
+        return row["created_at"] if row else None
+
+    def create_message(
+        self,
+        channel_id: int,
+        author_id: int,
+        content: str,
+        file_name: str | None = None,
+        content_type: str | None = None,
+        file_data: bytes | None = None,
+    ) -> dict:
         created_at = utc_now()
         with self.connect() as connection:
             cursor = connection.execute(
@@ -146,15 +206,43 @@ class Database:
                 (channel_id, author_id, content, created_at),
             )
             message_id = cursor.lastrowid
+            if file_data is not None:
+                connection.execute(
+                    """
+                    INSERT INTO attachments
+                        (message_id, file_name, content_type, file_data, file_size)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        message_id,
+                        file_name,
+                        content_type or "application/octet-stream",
+                        file_data,
+                        len(file_data),
+                    ),
+                )
             row = connection.execute(
                 """
                 SELECT messages.id, messages.channel_id, messages.author_id,
                        users.username AS author_username, messages.content,
-                       messages.created_at
+                       messages.created_at, attachments.file_name,
+                       attachments.file_size
                 FROM messages
                 JOIN users ON users.id = messages.author_id
+                LEFT JOIN attachments ON attachments.message_id = messages.id
                 WHERE messages.id = ?
                 """,
                 (message_id,),
             ).fetchone()
         return dict(row)
+
+    def get_attachment(self, message_id: int) -> sqlite3.Row | None:
+        with self.connect() as connection:
+            return connection.execute(
+                """
+                SELECT file_name, content_type, file_data
+                FROM attachments
+                WHERE message_id = ?
+                """,
+                (message_id,),
+            ).fetchone()

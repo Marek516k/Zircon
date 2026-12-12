@@ -13,6 +13,7 @@ from fastapi import FastAPI
 from starlette.websockets import WebSocketDisconnect
 
 from .app import create_app
+from .tunnel import CloudflareQuickTunnel
 
 async def _notify_server_deleted(app: FastAPI, channel_ids: list[int]) -> None:
     async with app.state.connections_lock:
@@ -54,10 +55,12 @@ class OperationsConsole(cmd.Cmd):
         server: uvicorn.Server,
         stdin: TextIO | None = None,
         stdout: TextIO | None = None,
+        quick_tunnel: CloudflareQuickTunnel | None = None,
     ):
         super().__init__(stdin=stdin, stdout=stdout)
         self.app = app
         self.server = server
+        self.quick_tunnel = quick_tunnel
 
     def _write(self, message: str = "") -> None:
         self.stdout.write(message + "\n")
@@ -516,9 +519,91 @@ class OperationsConsole(cmd.Cmd):
         )
         self._write(f"Deleted channel #{channel_id} and its messages.")
 
+    def do_settings(self, argument: str) -> None:
+        """settings [set] [cooldown|word-limit|file-size] [value]: view or change server limits."""
+        try:
+            parts = shlex.split(argument)
+        except ValueError as error:
+            self._write(f"Invalid command: {error}")
+            return
+
+        if not parts:
+            settings = self.app.state.database.get_settings()
+            self._write(
+                f"Message cooldown: {settings['message_cooldown_seconds']} second(s)"
+            )
+            self._write(f"Word limit per message: {settings['message_word_limit']}")
+            self._write(f"Maximum file size: {settings['max_file_size_mb']} MB")
+            return
+
+        if parts[0].lower() == "set":
+            parts = parts[1:]
+        if len(parts) != 2:
+            self._write(
+                "Usage: settings [set] <cooldown|word-limit|file-size> <value>"
+            )
+            return
+
+        options = {
+            "cooldown": ("message_cooldown_seconds", 0, 3600, "seconds"),
+            "word-limit": ("message_word_limit", 1, 4000, "words"),
+            "file-size": ("max_file_size_mb", 1, 100, "MB"),
+        }
+        name, raw_value = parts[0].lower(), parts[1]
+        if name not in options:
+            self._write("Choose cooldown, word-limit, or file-size.")
+            return
+        column, minimum, maximum, unit = options[name]
+        try:
+            value = int(raw_value)
+        except ValueError:
+            self._write(f"{name} must be a whole number.")
+            return
+        if not minimum <= value <= maximum:
+            self._write(f"{name} must be between {minimum} and {maximum} {unit}.")
+            return
+
+        try:
+            self.app.state.database.update_setting(column, value)
+        except sqlite3.Error as error:
+            self._write(f"Could not update server setting: {error}")
+            return
+        self.app.state.metrics.record_event(
+            f"Server setting {name} changed to {value} {unit} from console."
+        )
+        self._write(f"Updated {name} to {value} {unit}.")
+
+    def do_tunnel(self, argument: str) -> None:
+        """tunnel [start|stop|status]: manage a temporary Cloudflare public URL."""
+        action = argument.strip().lower() or "start"
+        if action not in ("start", "stop", "status"):
+            self._write("Usage: tunnel [start|stop|status]")
+            return
+        if self.quick_tunnel is None:
+            self._write("Cloudflare Quick Tunnel support is unavailable.")
+            return
+
+        if action == "status":
+            url = self.quick_tunnel.url
+            self._write(f"Cloudflare Quick Tunnel: {url}" if url else "Cloudflare Quick Tunnel: stopped")
+            return
+        if action == "stop":
+            self.quick_tunnel.stop()
+            self._write("Stopped Cloudflare Quick Tunnel.")
+            return
+
+        try:
+            url = self.quick_tunnel.start()
+        except RuntimeError as error:
+            self._write(f"Could not start Cloudflare Quick Tunnel: {error}")
+            return
+        self._write(f"Cloudflare Quick Tunnel: {url}")
+
     def do_exit(self, _argument: str) -> bool:
         """exit: stop the API and close this console."""
         self._write("Stopping Zircon...")
+        if self.quick_tunnel is not None:
+            self.quick_tunnel.stop()
         return True
 
     def do_EOF(self, argument: str) -> bool:
@@ -562,12 +647,14 @@ def run_console() -> None:
             "ZIRCON_PORT to a free port. Run either 'serve' or 'console', not both."
         )
 
-    console = OperationsConsole(app, server)
+    quick_tunnel = CloudflareQuickTunnel(port)
+    console = OperationsConsole(app, server, quick_tunnel=quick_tunnel)
     try:
         console.cmdloop()
     except KeyboardInterrupt:
         console._write()
     finally:
+        quick_tunnel.stop()
         server.should_exit = True
         server_thread.join(timeout=10)
         if server_thread.is_alive():

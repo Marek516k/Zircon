@@ -15,6 +15,7 @@ from zircon_server.app import create_app
 from zircon_server.console import OperationsConsole
 from zircon_server.console import run_console
 from zircon_server.security import decode_access_token
+from zircon_server.tunnel import QUICK_TUNNEL_URL
 
 
 class ChatServerApiTests(unittest.TestCase):
@@ -38,6 +39,43 @@ class ChatServerApiTests(unittest.TestCase):
             self.assertEqual(
                 _data_directory(), Path(data_home) / "ZirconServer"
             )
+
+    def test_cloudflare_quick_tunnel_url_pattern(self):
+        line = "2026-12-12T14:00:00Z INF | https://random-name.trycloudflare.com |"
+        match = QUICK_TUNNEL_URL.search(line)
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(0), "https://random-name.trycloudflare.com")
+
+    def test_operations_console_manages_quick_tunnel(self):
+        class FakeTunnel:
+            url = None
+
+            def start(self):
+                self.url = "https://test-tunnel.trycloudflare.com"
+                return self.url
+
+            def stop(self):
+                self.url = None
+
+        output = io.StringIO()
+        tunnel = FakeTunnel()
+        console = OperationsConsole(
+            self.app,
+            SimpleNamespace(
+                started=True,
+                config=SimpleNamespace(host="127.0.0.1", port=8000),
+            ),
+            stdin=io.StringIO(),
+            stdout=output,
+            quick_tunnel=tunnel,
+        )
+
+        console.onecmd("tunnel start")
+        self.assertIn("https://test-tunnel.trycloudflare.com", output.getvalue())
+        console.onecmd("tunnel status")
+        self.assertIn("https://test-tunnel.trycloudflare.com", output.getvalue())
+        console.onecmd("tunnel stop")
+        self.assertIn("Stopped Cloudflare Quick Tunnel.", output.getvalue())
 
     def register(self, username: str) -> tuple[str, dict]:
         response = self.client.post(
@@ -167,6 +205,126 @@ class ChatServerApiTests(unittest.TestCase):
         self.assertEqual(
             history.json()[0]["content"], "Hello from a hosted server"
         )
+
+    def test_console_updates_persisted_server_limits(self):
+        token, _ = self.register("host_user")
+        console, output = self.operations_console()
+
+        console.onecmd("settings")
+        self.assertIn("Message cooldown: 0 second(s)", output.getvalue())
+        console.onecmd("settings set cooldown 5")
+        console.onecmd("settings word-limit 120")
+        console.onecmd("settings set file-size 4")
+        console.onecmd("settings file-size 0")
+
+        settings = self.client.get(
+            "/api/settings", headers=self.auth(token)
+        )
+        self.assertEqual(
+            settings.json(),
+            {
+                "message_cooldown_seconds": 5,
+                "message_word_limit": 120,
+                "max_file_size_mb": 4,
+            },
+        )
+        self.assertIn("file-size must be between 1 and 100 MB.", output.getvalue())
+
+        restarted_app = create_app(
+            database_path=self.app.state.database.path,
+            secret_key="test-secret-key-for-zircon-tests",
+        )
+        with TestClient(restarted_app) as restarted_client:
+            self.assertEqual(
+                restarted_client.get(
+                    "/api/settings", headers=self.auth(token)
+                ).json(),
+                settings.json(),
+            )
+
+    def test_websocket_enforces_word_limit_and_message_cooldown(self):
+        token, _ = self.register("host_user")
+        server = self.client.post(
+            "/api/servers", headers=self.auth(token), json={"name": "Chat"}
+        ).json()
+        channel = self.client.get(
+            f"/api/servers/{server['id']}/channels", headers=self.auth(token)
+        ).json()[0]
+        self.app.state.database.update_setting("message_word_limit", 2)
+        self.app.state.database.update_setting("message_cooldown_seconds", 60)
+
+        with self.client.websocket_connect(
+            f"/api/servers/{server['id']}/channels/{channel['id']}/ws"
+        ) as websocket:
+            websocket.send_json({"type": "authenticate", "token": token})
+            websocket.receive_json()
+            websocket.send_json({"content": "one two three"})
+            self.assertIn("2 words", websocket.receive_json()["detail"])
+            websocket.send_json({"content": "one two"})
+            self.assertEqual(websocket.receive_json()["type"], "message")
+            websocket.send_json({"content": "another message"})
+            self.assertIn("cooldown active", websocket.receive_json()["detail"])
+
+    def test_file_messages_are_downloadable_and_respect_upload_limit(self):
+        token, _ = self.register("host_user")
+        outsider_token, _ = self.register("outsider")
+        server = self.client.post(
+            "/api/servers", headers=self.auth(token), json={"name": "Files"}
+        ).json()
+        channel = self.client.get(
+            f"/api/servers/{server['id']}/channels", headers=self.auth(token)
+        ).json()[0]
+        self.app.state.database.update_setting("max_file_size_mb", 1)
+        files_path = (
+            f"/api/servers/{server['id']}/channels/{channel['id']}/files"
+        )
+
+        with self.client.websocket_connect(
+            f"/api/servers/{server['id']}/channels/{channel['id']}/ws"
+        ) as websocket:
+            websocket.send_json({"type": "authenticate", "token": token})
+            websocket.receive_json()
+            upload = self.client.post(
+                files_path,
+                headers=self.auth(token),
+                data={"content": "A shared document"},
+                files={"file": ("notes.txt", b"file contents", "text/plain")},
+            )
+            broadcast = websocket.receive_json()
+            self.assertEqual(broadcast["type"], "message")
+            self.assertEqual(broadcast["message"]["file_name"], "notes.txt")
+
+        self.assertEqual(upload.status_code, 201, upload.text)
+        message = upload.json()
+        self.assertEqual(message["file_name"], "notes.txt")
+        self.assertEqual(message["file_size"], len(b"file contents"))
+        self.assertEqual(message["content"], "A shared document")
+
+        history = self.client.get(
+            f"/api/servers/{server['id']}/channels/{channel['id']}/messages",
+            headers=self.auth(token),
+        )
+        self.assertEqual(history.json()[0]["file_name"], "notes.txt")
+        download_path = (
+            f"/api/servers/{server['id']}/channels/{channel['id']}"
+            f"/messages/{message['id']}/file"
+        )
+        download = self.client.get(download_path, headers=self.auth(token))
+        self.assertEqual(download.content, b"file contents")
+        self.assertIn("attachment;", download.headers["content-disposition"])
+        self.assertEqual(
+            self.client.get(
+                download_path, headers=self.auth(outsider_token)
+            ).status_code,
+            404,
+        )
+
+        oversized = self.client.post(
+            files_path,
+            headers=self.auth(token),
+            files={"file": ("large.bin", b"x" * (1024 * 1024 + 1))},
+        )
+        self.assertEqual(oversized.status_code, 413)
 
     def test_operations_console_manages_chat_spaces_and_live_connections(self):
         token, user = self.register("host_user")
