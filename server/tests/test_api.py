@@ -650,6 +650,11 @@ class ChatServerApiTests(unittest.TestCase):
             headers=self.auth(token),
             json={"name": "temporary"},
         ).json()
+        later_channel = self.client.post(
+            f"/api/servers/{server['id']}/channels",
+            headers=self.auth(token),
+            json={"name": "later"},
+        ).json()
         with self.app.state.database.connect() as connection:
             connection.execute(
                 """
@@ -668,6 +673,10 @@ class ChatServerApiTests(unittest.TestCase):
             console.onecmd(
                 f"deletechannel {server['id']} {channel['id']} --yes"
             )
+            self.assertEqual(
+                websocket.receive_json()["type"],
+                "channel_deleted",
+            )
             with self.assertRaises(WebSocketDisconnect) as disconnect:
                 websocket.receive_json()
             self.assertEqual(disconnect.exception.code, 4404)
@@ -675,7 +684,7 @@ class ChatServerApiTests(unittest.TestCase):
         with self.app.state.database.connect() as connection:
             self.assertIsNone(
                 connection.execute(
-                    "SELECT id FROM channels WHERE id = ?", (channel["id"],)
+                    "SELECT id FROM channels WHERE name = ?", ("temporary",)
                 ).fetchone()
             )
             self.assertEqual(
@@ -690,8 +699,59 @@ class ChatServerApiTests(unittest.TestCase):
                     "SELECT COUNT(*) FROM channels WHERE server_id = ?",
                     (server["id"],),
                 ).fetchone()[0],
-                1,
+                2,
             )
+            reindexed_channel = connection.execute(
+                """
+                SELECT id FROM channels
+                WHERE server_id = ? AND name = 'later'
+                """,
+                (server["id"],),
+            ).fetchone()
+            self.assertEqual(reindexed_channel["id"], later_channel["id"] - 1)
+
+    def test_database_reindexes_server_and_channel_ids_after_server_deletion(self):
+        token, _ = self.register("host_user")
+        servers = [
+            self.client.post(
+                "/api/servers",
+                headers=self.auth(token),
+                json={"name": f"Chat {index}"},
+            ).json()
+            for index in range(3)
+        ]
+
+        self.assertTrue(
+            self.app.state.database.delete_chat_server(servers[1]["id"])
+        )
+
+        with self.app.state.database.connect() as connection:
+            server_ids = [
+                row["id"]
+                for row in connection.execute(
+                    "SELECT id FROM chat_servers ORDER BY id"
+                )
+            ]
+            channel_ids = [
+                row["id"]
+                for row in connection.execute("SELECT id FROM channels ORDER BY id")
+            ]
+            remaining_server = connection.execute(
+                "SELECT id FROM chat_servers WHERE name = ?", ("Chat 2",)
+            ).fetchone()
+            remaining_channel = connection.execute(
+                """
+                SELECT channels.id
+                FROM channels
+                JOIN chat_servers ON chat_servers.id = channels.server_id
+                WHERE chat_servers.name = 'Chat 2'
+                """
+            ).fetchone()
+
+        self.assertEqual(server_ids, [servers[0]["id"], servers[2]["id"] - 1])
+        self.assertEqual(channel_ids, [1, 2])
+        self.assertEqual(remaining_server["id"], servers[2]["id"] - 1)
+        self.assertEqual(remaining_channel["id"], 2)
 
     def test_console_reports_when_listen_port_is_already_in_use(self):
         listener = socket.socket()

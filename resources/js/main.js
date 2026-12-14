@@ -142,6 +142,66 @@ async function startApp() {
     }
 }
 
+async function refreshServers(deletedServerId) {
+    try {
+        const servers = await apiRequest("/servers");
+        state.servers = servers;
+        if (state.selectedServer && state.selectedServer.id === deletedServerId) {
+            state.selectedServer = null;
+            state.selectedChannel = null;
+            state.channels = [];
+            disconnectWebSocket();
+            state.messages.clear();
+            renderServers();
+            channelList.replaceChildren();
+            serverName.textContent = "Your servers";
+            channelHeading.textContent = "Choose a channel";
+            connectionStatus.textContent = "Loading...";
+            setEmptyState("Choose a server to see its channels.");
+            if (servers.length) {
+                await selectServer(servers[0]);
+            } else {
+                setEmptyState("Add a server or join one using an invite code.");
+                connectionStatus.textContent =
+                    "Create or join a chat server to get started.";
+            }
+        } else {
+            renderServers();
+        }
+    } catch (error) {
+        showNotice(error.message);
+    }
+}
+
+async function refreshChannels(deletedChannelId) {
+    if (!state.selectedServer) {
+        return;
+    }
+    const serverId = state.selectedServer.id;
+    try {
+        const channels = await apiRequest(`/servers/${serverId}/channels`);
+        if (!state.selectedServer || state.selectedServer.id !== serverId) {
+            return;
+        }
+        state.channels = channels;
+        renderChannels(channels);
+        if (state.selectedChannel && state.selectedChannel.id === deletedChannelId) {
+            state.selectedChannel = null;
+            disconnectWebSocket();
+            state.messages.clear();
+            if (channels.length) {
+                await selectChannel(channels[0]);
+            } else {
+                channelHeading.textContent = "Choose a channel";
+                connectionStatus.textContent = "Create a channel to start chatting.";
+                setEmptyState("Create a channel to start chatting.");
+            }
+        }
+    } catch (error) {
+        showNotice(error.message);
+    }
+}
+
 function displayName(username, nickname) {
     return nickname || username;
 }
@@ -477,6 +537,10 @@ function connectWebSocket(serverId, channelId) {
             notifyForMessage(payload.message);
         } else if (payload.type === "server_deleted") {
             websocket.close(4404, "This chat server was deleted.");
+            void refreshServers(serverId);
+        } else if (payload.type === "channel_deleted") {
+            websocket.close(4404, "This channel was deleted.");
+            void refreshChannels(channelId);
         } else if (payload.type === "error") {
             showNotice(payload.detail || "The chat server rejected that message.");
         }

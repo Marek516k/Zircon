@@ -32,6 +32,7 @@ async def _close_deleted_resource_connections(
     channel_ids: list[int],
     user_ids: tuple[int, ...],
     reason: str,
+    event_type: str | None = None,
 ) -> None:
     async with app.state.connections_lock:
         connections = set()
@@ -41,6 +42,8 @@ async def _close_deleted_resource_connections(
             connections.update(app.state.user_connections.get(user_id, set()))
     for websocket in connections:
         try:
+            if event_type is not None:
+                await websocket.send_json({"type": event_type})
             await websocket.close(code=4404, reason=reason)
         except (WebSocketDisconnect, RuntimeError):
             pass
@@ -294,20 +297,6 @@ class OperationsConsole(cmd.Cmd):
                 self._write("Deletion cancelled.")
                 return
 
-        loop = self.app.state.event_loop
-        if loop is not None and loop.is_running() and channel_ids:
-            future = asyncio.run_coroutine_threadsafe(
-                _notify_server_deleted(self.app, channel_ids), loop
-            )
-            try:
-                future.result(timeout=5)
-            except TimeoutError:
-                self._write("Could not close active connections; server was not deleted.")
-                return
-            except RuntimeError as error:
-                self._write(f"Could not close active connections: {error}")
-                return
-
         try:
             deleted = self.app.state.database.delete_chat_server(server_id)
         except sqlite3.Error as error:
@@ -316,6 +305,19 @@ class OperationsConsole(cmd.Cmd):
         if not deleted:
             self._write(f"Chat server #{server_id} no longer exists.")
             return
+
+        loop = self.app.state.event_loop
+        if loop is not None and loop.is_running() and channel_ids:
+            future = asyncio.run_coroutine_threadsafe(
+                _notify_server_deleted(self.app, channel_ids), loop
+            )
+            try:
+                future.result(timeout=5)
+            except TimeoutError:
+                self._write("Chat server deleted, but active connections could not be closed.")
+            except RuntimeError as error:
+                self._write(f"Chat server deleted, but connections could not be closed: {error}")
+
         self.app.state.metrics.record_event(
             f"Chat server {server_id} deleted from console."
         )
@@ -351,6 +353,12 @@ class OperationsConsole(cmd.Cmd):
                 self._write("Deletion cancelled.")
                 return
 
+        try:
+            deleted = self.app.state.database.delete_all_chat_servers()
+        except sqlite3.Error as error:
+            self._write(f"Could not delete chat servers: {error}")
+            return
+
         loop = self.app.state.event_loop
         if loop is not None and loop.is_running() and channel_ids:
             future = asyncio.run_coroutine_threadsafe(
@@ -359,17 +367,12 @@ class OperationsConsole(cmd.Cmd):
             try:
                 future.result(timeout=5)
             except TimeoutError:
-                self._write("Could not close active connections; servers were not deleted.")
-                return
+                self._write("Chat servers deleted, but active connections could not be closed.")
             except RuntimeError as error:
-                self._write(f"Could not close active connections: {error}")
-                return
+                self._write(
+                    f"Chat servers deleted, but connections could not be closed: {error}"
+                )
 
-        try:
-            deleted = self.app.state.database.delete_all_chat_servers()
-        except sqlite3.Error as error:
-            self._write(f"Could not delete chat servers: {error}")
-            return
         self.app.state.metrics.record_event(
             f"All {deleted} chat servers deleted from console."
         )
@@ -421,6 +424,15 @@ class OperationsConsole(cmd.Cmd):
                 self._write("Deletion cancelled.")
                 return
 
+        try:
+            deleted = self.app.state.database.delete_user(user["id"])
+        except sqlite3.Error as error:
+            self._write(f"Could not delete account: {error}")
+            return
+        if not deleted:
+            self._write(f"Account {user['username']!r} no longer exists.")
+            return
+
         loop = self.app.state.event_loop
         if loop is not None and loop.is_running():
             future = asyncio.run_coroutine_threadsafe(
@@ -435,20 +447,12 @@ class OperationsConsole(cmd.Cmd):
             try:
                 future.result(timeout=5)
             except TimeoutError:
-                self._write("Could not close active connections; account was not deleted.")
-                return
+                self._write("Account deleted, but active connections could not be closed.")
             except RuntimeError as error:
-                self._write(f"Could not close active connections: {error}")
-                return
+                self._write(
+                    f"Account deleted, but connections could not be closed: {error}"
+                )
 
-        try:
-            deleted = self.app.state.database.delete_user(user["id"])
-        except sqlite3.Error as error:
-            self._write(f"Could not delete account: {error}")
-            return
-        if not deleted:
-            self._write(f"Account {user['username']!r} no longer exists.")
-            return
         self.app.state.metrics.record_event(
             f"Account {user['username']} deleted from console."
         )
@@ -498,23 +502,6 @@ class OperationsConsole(cmd.Cmd):
                 self._write("Deletion cancelled.")
                 return
 
-        loop = self.app.state.event_loop
-        if loop is not None and loop.is_running():
-            future = asyncio.run_coroutine_threadsafe(
-                _close_deleted_resource_connections(
-                    self.app, [channel_id], (), "This channel was deleted."
-                ),
-                loop,
-            )
-            try:
-                future.result(timeout=5)
-            except TimeoutError:
-                self._write("Could not close active connections; channel was not deleted.")
-                return
-            except RuntimeError as error:
-                self._write(f"Could not close active connections: {error}")
-                return
-
         try:
             deleted = self.app.state.database.delete_channel(server_id, channel_id)
         except sqlite3.Error as error:
@@ -523,6 +510,28 @@ class OperationsConsole(cmd.Cmd):
         if not deleted:
             self._write(f"Channel #{channel_id} no longer exists.")
             return
+
+        loop = self.app.state.event_loop
+        if loop is not None and loop.is_running():
+            future = asyncio.run_coroutine_threadsafe(
+                _close_deleted_resource_connections(
+                    self.app,
+                    [channel_id],
+                    (),
+                    "This channel was deleted.",
+                    "channel_deleted",
+                ),
+                loop,
+            )
+            try:
+                future.result(timeout=5)
+            except TimeoutError:
+                self._write("Channel deleted, but active connections could not be closed.")
+            except RuntimeError as error:
+                self._write(
+                    f"Channel deleted, but connections could not be closed: {error}"
+                )
+
         self.app.state.metrics.record_event(
             f"Channel {channel_id} deleted from console."
         )

@@ -102,6 +102,70 @@ class Database:
                         f"ALTER TABLE users ADD COLUMN {name} {definition}"
                     )
 
+    def _reindex_servers(self, connection: sqlite3.Connection) -> None:
+        server_ids = [
+            row["id"]
+            for row in connection.execute(
+                "SELECT id FROM chat_servers ORDER BY id"
+            )
+        ]
+        connection.execute("PRAGMA defer_foreign_keys = ON")
+        for old_id in server_ids:
+            temporary_id = -old_id
+            connection.execute(
+                "UPDATE chat_servers SET id = ? WHERE id = ?",
+                (temporary_id, old_id),
+            )
+            connection.execute(
+                "UPDATE memberships SET server_id = ? WHERE server_id = ?",
+                (temporary_id, old_id),
+            )
+            connection.execute(
+                "UPDATE channels SET server_id = ? WHERE server_id = ?",
+                (temporary_id, old_id),
+            )
+        for new_id, old_id in enumerate(server_ids, start=1):
+            temporary_id = -old_id
+            connection.execute(
+                "UPDATE chat_servers SET id = ? WHERE id = ?",
+                (new_id, temporary_id),
+            )
+            connection.execute(
+                "UPDATE memberships SET server_id = ? WHERE server_id = ?",
+                (new_id, temporary_id),
+            )
+            connection.execute(
+                "UPDATE channels SET server_id = ? WHERE server_id = ?",
+                (new_id, temporary_id),
+            )
+
+    def _reindex_channels(self, connection: sqlite3.Connection) -> None:
+        channel_ids = [
+            row["id"]
+            for row in connection.execute("SELECT id FROM channels ORDER BY id")
+        ]
+        connection.execute("PRAGMA defer_foreign_keys = ON")
+        for old_id in channel_ids:
+            temporary_id = -old_id
+            connection.execute(
+                "UPDATE channels SET id = ? WHERE id = ?",
+                (temporary_id, old_id),
+            )
+            connection.execute(
+                "UPDATE messages SET channel_id = ? WHERE channel_id = ?",
+                (temporary_id, old_id),
+            )
+        for new_id, old_id in enumerate(channel_ids, start=1):
+            temporary_id = -old_id
+            connection.execute(
+                "UPDATE channels SET id = ? WHERE id = ?",
+                (new_id, temporary_id),
+            )
+            connection.execute(
+                "UPDATE messages SET channel_id = ? WHERE channel_id = ?",
+                (new_id, temporary_id),
+            )
+
     def get_user_profile(self, user_id: int) -> dict:
         with self.connect() as connection:
             row = connection.execute(
@@ -194,16 +258,25 @@ class Database:
             cursor = connection.execute(
                 "DELETE FROM chat_servers WHERE id = ?", (server_id,)
             )
+            if cursor.rowcount > 0:
+                self._reindex_servers(connection)
+                self._reindex_channels(connection)
         return cursor.rowcount > 0
 
     def delete_all_chat_servers(self) -> int:
         with self.connect() as connection:
             cursor = connection.execute("DELETE FROM chat_servers")
+            if cursor.rowcount > 0:
+                self._reindex_servers(connection)
+                self._reindex_channels(connection)
         return cursor.rowcount
 
     def delete_user(self, user_id: int) -> bool:
         with self.connect() as connection:
             cursor = connection.execute("DELETE FROM users WHERE id = ?", (user_id,))
+            if cursor.rowcount > 0:
+                self._reindex_servers(connection)
+                self._reindex_channels(connection)
         return cursor.rowcount > 0
 
     def delete_channel(self, server_id: int, channel_id: int) -> bool:
@@ -212,6 +285,8 @@ class Database:
                 "DELETE FROM channels WHERE id = ? AND server_id = ?",
                 (channel_id, server_id),
             )
+            if cursor.rowcount > 0:
+                self._reindex_channels(connection)
         return cursor.rowcount > 0
 
     def get_settings(self) -> dict:
