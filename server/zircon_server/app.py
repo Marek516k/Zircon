@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import logging
 import math
 import mimetypes
@@ -8,6 +9,7 @@ import secrets
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 from urllib.parse import quote
 
 from fastapi import (
@@ -33,6 +35,7 @@ from .security import (
     hash_password,
     verify_password,
 )
+from .logging_setup import configure_logging
 from .metrics import ServerMetrics
 from .storage import Database, utc_now
 
@@ -52,6 +55,13 @@ class JoinServerInput(BaseModel):
 
 class ChannelInput(BaseModel):
     name: str = Field(min_length=1, max_length=16)
+
+class UserProfileInput(BaseModel):
+    nickname: str | None = Field(default=None, max_length=24)
+    avatar_data: str | None = Field(default=None, max_length=350_000)
+    theme: Literal["light", "dark", "abyss"] | None = None
+    highlight_tags: bool | None = None
+    notifications_enabled: bool | None = None
 
 def _public_user(user) -> dict:
     return {"id": user["id"], "username": user["username"]}
@@ -78,8 +88,10 @@ def create_app(
         "ZIRCON_DATABASE", "zircon.sqlite3"
     )
     database = Database(resolved_database)
+    log_manager = configure_logging(database.path)
     app = FastAPI(title="Zircon Chat Server", version="1.0.0")
     app.state.database = database
+    app.state.log_manager = log_manager
     app.state.secret_key = resolved_secret
     app.state.channel_connections = {}
     app.state.user_connections = {}
@@ -208,6 +220,53 @@ def create_app(
     def me(user: dict = Depends(current_user)) -> dict:
         return user
 
+    @app.get("/api/me/settings")
+    def get_user_settings(user: dict = Depends(current_user)) -> dict:
+        return database.get_user_profile(user["id"])
+
+    @app.patch("/api/me/settings")
+    def update_user_settings(
+        payload: UserProfileInput, user: dict = Depends(current_user)
+    ) -> dict:
+        updates = payload.model_dump(exclude_unset=True)
+        if "nickname" in updates:
+            updates["nickname"] = (updates["nickname"] or "").strip()
+        if "avatar_data" in updates:
+            avatar_data = updates["avatar_data"]
+            if avatar_data is not None:
+                match = re.fullmatch(
+                    r"data:(image/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]*={0,2})",
+                    avatar_data,
+                )
+                if match is None:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Profile pictures must be PNG, JPEG, WebP, or GIF images.",
+                    )
+                try:
+                    image_bytes = base64.b64decode(match.group(2), validate=True)
+                except ValueError as error:
+                    raise HTTPException(
+                        status_code=422, detail="The profile picture is not valid base64."
+                    ) from error
+                signatures = {
+                    "image/png": lambda data: data.startswith(b"\x89PNG\r\n\x1a\n"),
+                    "image/jpeg": lambda data: data.startswith(b"\xff\xd8\xff"),
+                    "image/webp": lambda data: (
+                        len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WEBP"
+                    ),
+                    "image/gif": lambda data: data.startswith((b"GIF87a", b"GIF89a")),
+                }
+                if (
+                    len(image_bytes) > 256 * 1024
+                    or not signatures[match.group(1)](image_bytes)
+                ):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Choose a valid image smaller than 256 KB.",
+                    )
+        return database.update_user_profile(user["id"], updates)
+
     @app.get("/api/settings")
     def get_settings(user: dict = Depends(current_user)) -> dict:
         return database.get_settings()
@@ -324,7 +383,9 @@ def create_app(
             messages = connection.execute(
                 """
                 SELECT messages.id, messages.channel_id, messages.author_id,
-                       users.username AS author_username, messages.content,
+                       users.username AS author_username,
+                       users.nickname AS author_nickname,
+                       users.avatar_data AS author_avatar_data, messages.content,
                        messages.created_at, attachments.file_name,
                        attachments.file_size
                 FROM messages

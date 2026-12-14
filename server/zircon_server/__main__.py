@@ -26,4 +26,5 @@ if __name__ == "__main__":
             factory=True,
             host=os.environ.get("ZIRCON_HOST", "0.0.0.0"),
             port=int(os.environ.get("ZIRCON_PORT", "8000")),
+            log_config=None,
         )

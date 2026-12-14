@@ -33,7 +33,12 @@ class Database:
                     id INTEGER PRIMARY KEY,
                     username TEXT NOT NULL COLLATE NOCASE UNIQUE,
                     password_hash TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    nickname TEXT NOT NULL DEFAULT '',
+                    avatar_data TEXT,
+                    theme TEXT NOT NULL DEFAULT 'light',
+                    highlight_tags INTEGER NOT NULL DEFAULT 1,
+                    notifications_enabled INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS chat_servers (
                     id INTEGER PRIMARY KEY,
@@ -80,6 +85,66 @@ class Database:
                 INSERT OR IGNORE INTO server_settings (id) VALUES (1);
                 """
             )
+            user_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(users)").fetchall()
+            }
+            profile_columns = {
+                "nickname": "TEXT NOT NULL DEFAULT ''",
+                "avatar_data": "TEXT",
+                "theme": "TEXT NOT NULL DEFAULT 'light'",
+                "highlight_tags": "INTEGER NOT NULL DEFAULT 1",
+                "notifications_enabled": "INTEGER NOT NULL DEFAULT 0",
+            }
+            for name, definition in profile_columns.items():
+                if name not in user_columns:
+                    connection.execute(
+                        f"ALTER TABLE users ADD COLUMN {name} {definition}"
+                    )
+
+    def get_user_profile(self, user_id: int) -> dict:
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT nickname, avatar_data, theme, highlight_tags,
+                       notifications_enabled
+                FROM users WHERE id = ?
+                """,
+                (user_id,),
+            ).fetchone()
+        if row is None:
+            raise ValueError(f"Unknown user id: {user_id}")
+        return {
+            "nickname": row["nickname"],
+            "avatar_data": row["avatar_data"],
+            "theme": row["theme"],
+            "highlight_tags": bool(row["highlight_tags"]),
+            "notifications_enabled": bool(row["notifications_enabled"]),
+        }
+
+    def update_user_profile(self, user_id: int, updates: dict) -> dict:
+        columns = {
+            "nickname": "nickname",
+            "avatar_data": "avatar_data",
+            "theme": "theme",
+            "highlight_tags": "highlight_tags",
+            "notifications_enabled": "notifications_enabled",
+        }
+        values = {
+            name: int(value) if name in {"highlight_tags", "notifications_enabled"} else value
+            for name, value in updates.items()
+            if name in columns
+        }
+        if values:
+            assignments = ", ".join(f"{columns[name]} = ?" for name in values)
+            with self.connect() as connection:
+                cursor = connection.execute(
+                    f"UPDATE users SET {assignments} WHERE id = ?",
+                    (*values.values(), user_id),
+                )
+                if cursor.rowcount == 0:
+                    raise ValueError(f"Unknown user id: {user_id}")
+        return self.get_user_profile(user_id)
 
     def get_user(self, user_id: int) -> sqlite3.Row | None:
         with self.connect() as connection:
@@ -224,7 +289,9 @@ class Database:
             row = connection.execute(
                 """
                 SELECT messages.id, messages.channel_id, messages.author_id,
-                       users.username AS author_username, messages.content,
+                       users.username AS author_username,
+                       users.nickname AS author_nickname,
+                       users.avatar_data AS author_avatar_data, messages.content,
                        messages.created_at, attachments.file_name,
                        attachments.file_size
                 FROM messages

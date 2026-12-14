@@ -199,21 +199,30 @@ class OperationsConsole(cmd.Cmd):
             )
 
     def do_logs(self, argument: str) -> None:
-        """logs [count]: show recent connection, message, and admin events."""
+        """logs [retention <days>]: show the log folder or set log retention."""
         try:
-            count = int(argument.strip()) if argument.strip() else 20
-        except ValueError:
-            self._write("Usage: logs [number-of-events]")
+            parts = shlex.split(argument)
+        except ValueError as error:
+            self._write(f"Invalid command: {error}")
             return
-        if not 1 <= count <= 100:
-            self._write("Choose between 1 and 100 events.")
+        manager = self.app.state.log_manager
+        if not parts:
+            self._write(f"Log folder: {manager.directory}")
+            self._write(f"Log retention: {manager.retention_days} day(s)")
             return
-        events = self.app.state.metrics.snapshot()["events"][-count:]
-        if not events:
-            self._write("No events recorded yet.")
+        if len(parts) != 2 or parts[0].lower() != "retention":
+            self._write("Usage: logs [retention <days>]")
             return
-        for event in events:
-            self._write(f"{event['time']}  {event['message']}")
+        try:
+            days = int(parts[1])
+            manager.set_retention(days)
+        except ValueError as error:
+            self._write(str(error))
+            return
+        except OSError as error:
+            self._write(f"Could not update log retention: {error}")
+            return
+        self._write(f"Log retention set to {days} day(s).")
 
     def do_create(self, argument: str) -> None:
         """create <owner> "<name>": create a chat space and print its invite."""
@@ -616,7 +625,7 @@ def run_console() -> None:
     port = int(os.environ.get("ZIRCON_PORT", "8000"))
     app = create_app()
     server = uvicorn.Server(
-        uvicorn.Config(app, host=host, port=port, log_level="info")
+        uvicorn.Config(app, host=host, port=port, log_level="info", log_config=None)
     )
     startup_error: list[Exception] = []
 

@@ -33,6 +33,13 @@ const state = {
     reconnectTimer: null,
     selectionVersion: 0,
     maxFileSizeMb: 10,
+    profile: {
+        nickname: "",
+        avatar_data: null,
+        theme: "light",
+        highlight_tags: true,
+        notifications_enabled: false
+    },
     messages: new Map()
 };
 
@@ -45,10 +52,7 @@ if (!apiUrl || !accessToken) {
         console.error("Could not read the saved Zircon account.", error);
     }
 
-    document.getElementById("account-name").textContent =
-        state.user ? state.user.username || "Signed in" : "Signed in";
-    document.getElementById("account-avatar").textContent =
-        (state.user ? state.user.username || "?" : "?").slice(0, 1).toUpperCase();
+    renderAccountProfile();
     void startApp();
 }
 
@@ -114,12 +118,16 @@ async function apiRequest(path, options = {}) {
 
 async function startApp() {
     try {
-        const [settings, servers] = await Promise.all([
+        const [settings, servers, profile] = await Promise.all([
             apiRequest("/settings"),
-            apiRequest("/servers")
+            apiRequest("/servers"),
+            apiRequest("/me/settings")
         ]);
         state.maxFileSizeMb = settings.max_file_size_mb;
         state.servers = servers;
+        state.profile = profile;
+        applyTheme();
+        renderAccountProfile();
         renderServers();
         if (state.servers.length) {
             await selectServer(state.servers[0]);
@@ -132,6 +140,38 @@ async function startApp() {
         connectionStatus.textContent = "Could not connect.";
         showNotice(error.message);
     }
+}
+
+function displayName(username, nickname) {
+    return nickname || username;
+}
+
+function renderAvatar(element, imageData, fallbackName) {
+    element.replaceChildren();
+    if (imageData) {
+        const image = document.createElement("img");
+        image.src = imageData;
+        image.alt = "";
+        image.setAttribute("aria-hidden", "true");
+        element.append(image);
+    } else {
+        element.textContent = (fallbackName || "?").slice(0, 1).toUpperCase();
+    }
+}
+
+function renderAccountProfile() {
+    const username = state.user && state.user.username || "Signed in";
+    document.getElementById("account-name").textContent =
+        displayName(username, state.profile.nickname);
+    renderAvatar(
+        document.getElementById("account-avatar"),
+        state.profile.avatar_data,
+        username
+    );
+}
+
+function applyTheme() {
+    document.body.dataset.theme = state.profile.theme;
 }
 
 function renderServers() {
@@ -265,18 +305,28 @@ function renderMessages() {
         const header = document.createElement("div");
         header.className = "message-meta";
         const author = document.createElement("strong");
-        author.textContent = message.author_username;
+        author.textContent = displayName(
+            message.author_username,
+            message.author_nickname
+        );
+        const avatar = document.createElement("span");
+        avatar.className = "message-avatar";
+        renderAvatar(avatar, message.author_avatar_data, message.author_username);
         const time = document.createElement("time");
         time.dateTime = message.created_at;
         const date = new Date(message.created_at);
         time.textContent = Number.isNaN(date.getTime()) ?
             "" :
             date.toLocaleString([], { dateStyle: "short", timeStyle: "short" });
-        header.append(author, time);
+        header.append(avatar, author, time);
         article.append(header);
         if (message.content) {
             const content = document.createElement("p");
-            content.textContent = message.content;
+            if (state.profile.highlight_tags) {
+                appendHighlightedTags(content, message.content);
+            } else {
+                content.textContent = message.content;
+            }
             article.append(content);
         }
         if (message.file_name) {
@@ -296,6 +346,60 @@ function renderMessages() {
     if (shouldScroll) {
         messageList.scrollTop = messageList.scrollHeight;
     }
+}
+
+function appendHighlightedTags(element, text) {
+    const tagPattern = /(^|[^A-Za-z0-9_])(@[A-Za-z0-9_-]{1,32})/g;
+    let previousEnd = 0;
+    let match;
+    while ((match = tagPattern.exec(text)) !== null) {
+        const tagStart = match.index + match[1].length;
+        element.append(document.createTextNode(text.slice(previousEnd, tagStart)));
+        const tag = document.createElement("span");
+        tag.className = "message-tag";
+        tag.textContent = match[2];
+        element.append(tag);
+        previousEnd = tagPattern.lastIndex;
+    }
+    element.append(document.createTextNode(text.slice(previousEnd)));
+}
+
+function isMentioned(content) {
+    const names = [
+        state.user && state.user.username,
+        state.profile.nickname
+    ].filter(Boolean);
+    return names.some((name) => {
+        const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        return new RegExp(
+            `(^|[^A-Za-z0-9_])@${escapedName}(?![A-Za-z0-9_-])`,
+            "i"
+        ).test(content);
+    });
+}
+
+function notifyForMessage(message) {
+    if (!state.profile.notifications_enabled ||
+        !document.hidden ||
+        !message.content ||
+        message.author_id === (state.user && state.user.id) ||
+        !isMentioned(message.content)) {
+        return;
+    }
+    if (typeof Notification === "undefined" || Notification.permission !== "granted") {
+        return;
+    }
+    const notification = new Notification(
+        `${displayName(message.author_username, message.author_nickname)} mentioned you`,
+        {
+            body: message.content.slice(0, 180),
+            tag: `zircon-message-${message.id}`
+        }
+    );
+    notification.addEventListener("click", () => {
+        window.focus();
+        notification.close();
+    });
 }
 
 function formatFileSize(bytes) {
@@ -370,6 +474,7 @@ function connectWebSocket(serverId, channelId) {
         } else if (payload.type === "message" && payload.message) {
             state.messages.set(payload.message.id, payload.message);
             renderMessages();
+            notifyForMessage(payload.message);
         } else if (payload.type === "server_deleted") {
             websocket.close(4404, "This chat server was deleted.");
         } else if (payload.type === "error") {
@@ -577,6 +682,118 @@ document.getElementById("create-channel-form").addEventListener("submit", async(
         }
     } catch (error) {
         message.textContent = error.message;
+    } finally {
+        button.disabled = false;
+    }
+});
+
+const settingsDialog = document.getElementById("settings-dialog");
+const settingsForm = document.getElementById("settings-form");
+const profilePictureInput = document.getElementById("profile-picture");
+const settingsMessage = document.getElementById("settings-message");
+let pendingAvatarData;
+let avatarReadPending = false;
+let avatarReadVersion = 0;
+
+document.getElementById("open-settings").addEventListener("click", () => {
+    settingsForm.elements.nickname.value = state.profile.nickname;
+    settingsForm.elements.theme.value = state.profile.theme;
+    settingsForm.elements.highlight_tags.checked = state.profile.highlight_tags;
+    settingsForm.elements.notifications_enabled.checked =
+        state.profile.notifications_enabled;
+    profilePictureInput.value = "";
+    pendingAvatarData = undefined;
+    avatarReadPending = false;
+    avatarReadVersion++;
+    settingsMessage.textContent = "";
+    settingsDialog.showModal();
+});
+
+profilePictureInput.addEventListener("change", () => {
+    const file = profilePictureInput.files[0];
+    if (!file) {
+        return;
+    }
+    const readVersion = ++avatarReadVersion;
+    const allowedTypes = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+    if (!allowedTypes.includes(file.type) || file.size > 256 * 1024) {
+        settingsMessage.textContent =
+            "Choose a PNG, JPEG, WebP, or GIF image smaller than 256 KB.";
+        profilePictureInput.value = "";
+        pendingAvatarData = undefined;
+        avatarReadPending = false;
+        return;
+    }
+    avatarReadPending = true;
+    const reader = new FileReader();
+    reader.addEventListener("load", () => {
+        if (readVersion !== avatarReadVersion) {
+            return;
+        }
+        pendingAvatarData = reader.result;
+        avatarReadPending = false;
+        settingsMessage.textContent = "Profile picture ready to save.";
+    });
+    reader.addEventListener("error", () => {
+        if (readVersion !== avatarReadVersion) {
+            return;
+        }
+        settingsMessage.textContent = "Could not read the selected image.";
+        pendingAvatarData = undefined;
+        avatarReadPending = false;
+    });
+    reader.readAsDataURL(file);
+});
+
+document.getElementById("clear-profile-picture").addEventListener("click", () => {
+    profilePictureInput.value = "";
+    pendingAvatarData = null;
+    avatarReadPending = false;
+    avatarReadVersion++;
+    settingsMessage.textContent = "Profile picture will be removed when saved.";
+});
+
+settingsForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = document.getElementById("save-settings");
+    const notificationsEnabled = settingsForm.elements.notifications_enabled.checked;
+    button.disabled = true;
+    settingsMessage.textContent = "";
+    try {
+        if (avatarReadPending) {
+            throw new Error("Wait for the profile picture to finish loading.");
+        }
+        if (notificationsEnabled) {
+            if (typeof Notification === "undefined") {
+                throw new Error("Desktop notifications are not supported here.");
+            }
+            if (Notification.permission === "default") {
+                await Notification.requestPermission();
+            }
+            if (Notification.permission !== "granted") {
+                throw new Error("Allow notifications in your browser or app settings.");
+            }
+        }
+        const updates = {
+            nickname: settingsForm.elements.nickname.value.trim(),
+            theme: settingsForm.elements.theme.value,
+            highlight_tags: settingsForm.elements.highlight_tags.checked,
+            notifications_enabled: notificationsEnabled
+        };
+        if (pendingAvatarData !== undefined) {
+            updates.avatar_data = pendingAvatarData;
+        }
+        state.profile = await apiRequest("/me/settings", {
+            method: "PATCH",
+            body: JSON.stringify(updates)
+        });
+        applyTheme();
+        renderAccountProfile();
+        renderMessages();
+        settingsDialog.close();
+        showNotice("Profile settings saved.");
+    } catch (error) {
+        settingsMessage.textContent = error.message;
     } finally {
         button.disabled = false;
     }

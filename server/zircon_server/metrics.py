@@ -1,6 +1,10 @@
 from collections import deque
+import logging
 from threading import Lock
 from .storage import utc_now
+
+logger = logging.getLogger("zircon_server.events")
+
 
 class ServerMetrics:
     def __init__(self) -> None:
@@ -11,6 +15,7 @@ class ServerMetrics:
 
     def _record(self, message: str) -> None:
         self._events.append({"time": utc_now(), "message": message})
+        logger.info("%s", message)
 
     def record_event(self, message: str) -> None:
         with self._lock:

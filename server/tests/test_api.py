@@ -1,6 +1,7 @@
 import io
 import os
 import socket
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,6 +15,7 @@ from console_launcher import _data_directory
 from zircon_server.app import create_app
 from zircon_server.console import OperationsConsole
 from zircon_server.console import run_console
+from zircon_server.logging_setup import close_logging
 from zircon_server.security import decode_access_token
 from zircon_server.tunnel import QUICK_TUNNEL_URL
 
@@ -29,6 +31,7 @@ class ChatServerApiTests(unittest.TestCase):
         self.client = TestClient(app)
 
     def tearDown(self):
+        close_logging()
         self.temp_dir.cleanup()
 
     def test_linux_build_uses_xdg_data_directory(self):
@@ -121,6 +124,132 @@ class ChatServerApiTests(unittest.TestCase):
             json={"username": "HOST_USER", "password": "secure-passphrase"},
         )
         self.assertEqual(duplicate.status_code, 409)
+
+    def test_user_profile_settings_are_private_persistent_and_used_in_messages(self):
+        token, user = self.register("profile_user")
+        headers = self.auth(token)
+        default_settings = self.client.get(
+            "/api/me/settings", headers=headers
+        ).json()
+        self.assertEqual(
+            default_settings,
+            {
+                "nickname": "",
+                "avatar_data": None,
+                "theme": "light",
+                "highlight_tags": True,
+                "notifications_enabled": False,
+            },
+        )
+
+        avatar = (
+            "data:image/png;base64,"
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQ5sAAAAASUVORK5CYII="
+        )
+        updated = self.client.patch(
+            "/api/me/settings",
+            headers=headers,
+            json={
+                "nickname": "  Zircon fan  ",
+                "avatar_data": avatar,
+                "theme": "abyss",
+                "highlight_tags": False,
+                "notifications_enabled": True,
+            },
+        )
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(
+            updated.json(),
+            {
+                "nickname": "Zircon fan",
+                "avatar_data": avatar,
+                "theme": "abyss",
+                "highlight_tags": False,
+                "notifications_enabled": True,
+            },
+        )
+        self.assertEqual(
+            self.client.get("/api/me/settings", headers=headers).json(),
+            updated.json(),
+        )
+
+        server = self.client.post(
+            "/api/servers", headers=headers, json={"name": "Profile"}
+        ).json()
+        channel = self.client.get(
+            f"/api/servers/{server['id']}/channels", headers=headers
+        ).json()[0]
+        with self.client.websocket_connect(
+            f"/api/servers/{server['id']}/channels/{channel['id']}/ws"
+        ) as websocket:
+            websocket.send_json({"type": "authenticate", "token": token})
+            websocket.receive_json()
+            websocket.send_json({"content": "Hello"})
+            sent_message = websocket.receive_json()["message"]
+        self.assertEqual(sent_message["author_id"], user["id"])
+        self.assertEqual(sent_message["author_nickname"], "Zircon fan")
+        self.assertEqual(sent_message["author_avatar_data"], avatar)
+
+        restarted_app = create_app(
+            database_path=self.app.state.database.path,
+            secret_key="test-secret-key-for-zircon-tests",
+        )
+        with TestClient(restarted_app) as restarted_client:
+            self.assertEqual(
+                restarted_client.get(
+                    "/api/me/settings", headers=headers
+                ).json(),
+                updated.json(),
+            )
+
+    def test_user_profile_settings_reject_invalid_avatars_and_themes(self):
+        token, _ = self.register("profile_user")
+        headers = self.auth(token)
+        invalid_avatar = self.client.patch(
+            "/api/me/settings",
+            headers=headers,
+            json={"avatar_data": "data:image/svg+xml;base64,PHN2Zy8+"},
+        )
+        self.assertEqual(invalid_avatar.status_code, 422)
+
+        invalid_theme = self.client.patch(
+            "/api/me/settings",
+            headers=headers,
+            json={"theme": "sunset"},
+        )
+        self.assertEqual(invalid_theme.status_code, 422)
+
+    def test_user_profile_settings_migrate_existing_user_tables(self):
+        database_path = Path(self.temp_dir.name) / "legacy.sqlite3"
+        connection = sqlite3.connect(database_path)
+        connection.execute(
+            """
+            CREATE TABLE users (
+                id INTEGER PRIMARY KEY,
+                username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.close()
+        app = create_app(
+            database_path=database_path,
+            secret_key="test-secret-key-for-zircon-tests",
+        )
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/auth/register",
+                json={"username": "legacy_user", "password": "secure-passphrase"},
+            )
+            token = response.json()["access_token"]
+            self.assertEqual(
+                client.get(
+                    "/api/me/settings",
+                    headers=self.auth(token),
+                ).json()["theme"],
+                "light",
+            )
 
     def test_host_invite_and_join_chat_server(self):
         host_token, host = self.register("host_user")
@@ -241,6 +370,33 @@ class ChatServerApiTests(unittest.TestCase):
                 ).json(),
                 settings.json(),
             )
+
+    def test_console_log_retention_saves_setting_and_prunes_old_text_logs(self):
+        console, output = self.operations_console()
+        manager = self.app.state.log_manager
+        old_log = manager.directory / "zircon-2000-01-01.txt"
+        old_log.write_text("expired log", encoding="utf-8")
+        os.utime(old_log, (946684800, 946684800))
+
+        self.app.state.metrics.record_event("test event saved to file")
+        console.onecmd("logs")
+        console.onecmd("logs retention 7")
+        console.onecmd("logs retention 0")
+
+        self.assertIn(f"Log folder: {manager.directory}", output.getvalue())
+        self.assertIn("Log retention set to 7 day(s).", output.getvalue())
+        self.assertIn("Log retention must be between 1 and 3650 days.", output.getvalue())
+        self.assertEqual(manager.retention_path.read_text(encoding="utf-8").strip(), "7")
+        self.assertFalse(old_log.exists())
+        log_text = (manager.directory / "zircon.txt").read_text(encoding="utf-8")
+        self.assertIn("test event saved to file", log_text)
+        self.assertNotIn("test event saved to file", output.getvalue())
+
+        restarted_app = create_app(
+            database_path=self.app.state.database.path,
+            secret_key="test-secret-key-for-zircon-tests",
+        )
+        self.assertEqual(restarted_app.state.log_manager.retention_days, 7)
 
     def test_websocket_enforces_word_limit_and_message_cooldown(self):
         token, _ = self.register("host_user")

@@ -205,6 +205,18 @@ input:disabled {
     font-weight: 700;
 }
 
+.account-avatar img,
+.message-avatar img {
+    width: 100%;
+    height: 100%;
+    border-radius: inherit;
+    object-fit: cover;
+}
+
+.settings-button {
+    font-size: 1rem;
+}
+
 .account-name {
     min-width: 0;
     flex: 1;
@@ -274,6 +286,20 @@ input:disabled {
     gap: 9px;
 }
 
+.message-avatar {
+    display: grid;
+    width: 28px;
+    height: 28px;
+    flex: 0 0 auto;
+    place-items: center;
+    overflow: hidden;
+    border-radius: 50%;
+    color: #f3fbf5;
+    background: #337264;
+    font-size: 0.75rem;
+    font-weight: 700;
+}
+
 .message-meta strong {
     color: #315d50;
     font-size: 0.9rem;
@@ -290,6 +316,14 @@ input:disabled {
     font-size: 0.92rem;
     line-height: 1.5;
     white-space: pre-wrap;
+}
+
+.message-tag {
+    border-radius: 4px;
+    padding: 1px 3px;
+    color: #1d5e9d;
+    background: #dceeff;
+    font-weight: 700;
 }
 
 .attachment-link {
@@ -440,6 +474,48 @@ input:disabled {
     background: #fff;
 }
 
+.dialog-form select {
+    width: 100%;
+    min-height: 42px;
+    border: 1px solid #cbd6cc;
+    border-radius: 6px;
+    padding: 9px 11px;
+    color: #243a34;
+    background: #fff;
+}
+
+.dialog-form .setting-hint {
+    margin-top: -5px;
+    color: #75827a;
+    font-size: 0.75rem;
+}
+
+.dialog-form .secondary-button {
+    justify-self: start;
+    margin-top: 0;
+    border: 1px solid #d5ded6;
+    color: #40564c;
+    background: #f1f5f1;
+}
+
+.dialog-form .secondary-button:hover {
+    background: #e5ece5;
+}
+
+.dialog-form .setting-toggle {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+}
+
+.dialog-form .setting-checkbox {
+    width: 17px;
+    min-height: 17px;
+    flex: 0 0 auto;
+    margin: 0;
+    accent-color: #286153;
+}
+
 .dialog-form input:focus {
     border-color: #438575;
     box-shadow: 0 0 0 3px rgba(51, 114, 100, 0.12);
@@ -474,6 +550,176 @@ input:disabled {
     clip: rect(0, 0, 0, 0);
     white-space: nowrap;
     clip-path: inset(50%);
+}
+
+body[data-theme="dark"] {
+    color: #e1e8ed;
+    background-color: #111820;
+    background-image: radial-gradient(#263542 0.7px, transparent 0.7px);
+}
+
+body[data-theme="dark"] .server-rail {
+    background: #172a35;
+}
+
+body[data-theme="dark"] .channel-sidebar,
+body[data-theme="dark"] .app-dialog {
+    border-color: #303c47;
+    color: #e1e8ed;
+    background: #202a34;
+}
+
+body[data-theme="dark"] .chat-panel {
+    border-color: #303c47;
+    background: #18212a;
+}
+
+body[data-theme="dark"] .sidebar-header,
+body[data-theme="dark"] .chat-header,
+body[data-theme="dark"] .account-panel,
+body[data-theme="dark"] .dialog-form+.dialog-form {
+    border-color: #303c47;
+}
+
+body[data-theme="dark"] .sidebar-header h1,
+body[data-theme="dark"] .chat-header h2,
+body[data-theme="dark"] .message>p,
+body[data-theme="dark"] .account-name,
+body[data-theme="dark"] .dialog-form h2 {
+    color: #e1e8ed;
+}
+
+body[data-theme="dark"] .channel-button,
+body[data-theme="dark"] .chat-header p,
+body[data-theme="dark"] .dialog-form label {
+    color: #a7b5c1;
+}
+
+body[data-theme="dark"] .channel-button:hover,
+body[data-theme="dark"] .channel-button[aria-pressed="true"],
+body[data-theme="dark"] .icon-button,
+body[data-theme="dark"] .attachment-button {
+    color: #c8d8e6;
+    background: #2b3b48;
+}
+
+body[data-theme="dark"] .message-meta strong {
+    color: #8fc7e8;
+}
+
+body[data-theme="dark"] .message-tag {
+    color: #b6dcff;
+    background: #254765;
+}
+
+body[data-theme="dark"] .message-form,
+body[data-theme="dark"] .dialog-form input,
+body[data-theme="dark"] .dialog-form select {
+    border-color: #3a4855;
+    color: #e1e8ed;
+    background: #202a34;
+}
+
+body[data-theme="dark"] .attachment-link {
+    border-color: #3a4855;
+    color: #b6d6ef;
+    background: #263745;
+}
+
+body[data-theme="dark"] .message-form input {
+    color: #e1e8ed;
+}
+
+body[data-theme="dark"] .dialog-form .secondary-button,
+body[data-theme="dark"] .dialog-close {
+    border-color: #3a4855;
+    color: #d3dee6;
+    background: #2b3742;
+}
+
+body[data-theme="abyss"] {
+    color: #d9e8ff;
+    background-color: #071629;
+    background-image: radial-gradient(#152e4e 0.7px, transparent 0.7px);
+}
+
+body[data-theme="abyss"] .server-rail {
+    background: #102b50;
+}
+
+body[data-theme="abyss"] .channel-sidebar,
+body[data-theme="abyss"] .app-dialog {
+    border-color: #234367;
+    color: #d9e8ff;
+    background: #10213a;
+}
+
+body[data-theme="abyss"] .chat-panel {
+    border-color: #234367;
+    background: #0c1b31;
+}
+
+body[data-theme="abyss"] .sidebar-header,
+body[data-theme="abyss"] .chat-header,
+body[data-theme="abyss"] .account-panel,
+body[data-theme="abyss"] .dialog-form+.dialog-form {
+    border-color: #234367;
+}
+
+body[data-theme="abyss"] .sidebar-header h1,
+body[data-theme="abyss"] .chat-header h2,
+body[data-theme="abyss"] .message>p,
+body[data-theme="abyss"] .account-name,
+body[data-theme="abyss"] .dialog-form h2 {
+    color: #d9e8ff;
+}
+
+body[data-theme="abyss"] .channel-button,
+body[data-theme="abyss"] .chat-header p,
+body[data-theme="abyss"] .dialog-form label {
+    color: #9eb4d1;
+}
+
+body[data-theme="abyss"] .channel-button:hover,
+body[data-theme="abyss"] .channel-button[aria-pressed="true"],
+body[data-theme="abyss"] .icon-button,
+body[data-theme="abyss"] .attachment-button {
+    color: #d2e6ff;
+    background: #1b385d;
+}
+
+body[data-theme="abyss"] .message-meta strong {
+    color: #79baff;
+}
+
+body[data-theme="abyss"] .message-tag {
+    color: #c4e2ff;
+    background: #1c416b;
+}
+
+body[data-theme="abyss"] .message-form,
+body[data-theme="abyss"] .dialog-form input,
+body[data-theme="abyss"] .dialog-form select {
+    border-color: #2b4a70;
+    color: #d9e8ff;
+    background: #10213a;
+}
+
+body[data-theme="abyss"] .attachment-link {
+    border-color: #2b4a70;
+    color: #b8d7ff;
+    background: #172f50;
+}
+
+body[data-theme="abyss"] .message-form input {
+    color: #d9e8ff;
+}
+
+body[data-theme="abyss"] .dialog-form .secondary-button,
+body[data-theme="abyss"] .dialog-close {
+    border-color: #2b4a70;
+    color: #d9e8ff;
+    background: #1b385d;
 }
 
 @media (max-width: 740px) {
