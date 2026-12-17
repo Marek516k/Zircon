@@ -8,7 +8,17 @@ if (typeof NL_PORT !== "undefined" && typeof NL_TOKEN !== "undefined") {
 const API_URL_KEY = "zircon.apiUrl";
 const TOKEN_KEY = "zircon.accessToken";
 const USER_KEY = "zircon.user";
-const apiUrl = (localStorage.getItem(API_URL_KEY) || "").replace(/\/+$/, "");
+const savedApiUrl = localStorage.getItem(API_URL_KEY) || "";
+let apiUrl = "";
+try {
+    apiUrl = normalizeServerUrl(savedApiUrl);
+} catch (error) {
+    if (savedApiUrl) {
+        console.error("Refusing to use an unsafe chat server URL.", error);
+        localStorage.removeItem(TOKEN_KEY);
+        localStorage.removeItem(USER_KEY);
+    }
+}
 const accessToken = localStorage.getItem(TOKEN_KEY);
 const serverList = document.getElementById("server-list");
 const channelList = document.getElementById("channel-list");
@@ -18,6 +28,7 @@ const connectionStatus = document.getElementById("connection-status");
 const messageList = document.getElementById("message-list");
 const messageForm = document.getElementById("message-form");
 const messageInput = document.getElementById("message-input");
+const messageWarning = document.getElementById("message-warning");
 const attachmentInput = document.getElementById("attachment-input");
 const attachmentName = document.getElementById("attachment-name");
 const sendButton = document.getElementById("send-button");
@@ -33,10 +44,13 @@ const state = {
     reconnectTimer: null,
     selectionVersion: 0,
     maxFileSizeMb: 10,
+    messageWordLimit: 500,
     profile: {
         nickname: "",
         avatar_data: null,
         theme: "light",
+        accent_color: "green",
+        message_density: "comfortable",
         highlight_tags: true,
         notifications_enabled: false
     },
@@ -124,6 +138,8 @@ async function startApp() {
             apiRequest("/me/settings")
         ]);
         state.maxFileSizeMb = settings.max_file_size_mb;
+        state.messageWordLimit = settings.message_word_limit;
+        updateMessageWarning();
         state.servers = servers;
         state.profile = profile;
         applyTheme();
@@ -221,17 +237,25 @@ function renderAvatar(element, imageData, fallbackName) {
 
 function renderAccountProfile() {
     const username = state.user && state.user.username || "Signed in";
-    document.getElementById("account-name").textContent =
-        displayName(username, state.profile.nickname);
+    const name = displayName(username, state.profile.nickname);
+    document.getElementById("account-name").textContent = name;
     renderAvatar(
         document.getElementById("account-avatar"),
         state.profile.avatar_data,
         username
     );
+    const previewName = document.getElementById("profile-name-preview");
+    const previewAvatar = document.getElementById("profile-avatar-preview");
+    if (previewName && previewAvatar) {
+        previewName.textContent = name;
+        renderAvatar(previewAvatar, state.profile.avatar_data, username);
+    }
 }
 
 function applyTheme() {
     document.body.dataset.theme = state.profile.theme;
+    document.body.dataset.accent = state.profile.accent_color;
+    document.body.dataset.messageDensity = state.profile.message_density;
 }
 
 function renderServers() {
@@ -359,27 +383,32 @@ function renderMessages() {
         setEmptyState("No messages yet. Start the conversation.");
         return;
     }
+    let previousMessage = null;
+    let article = null;
     for (const message of messages) {
-        const article = document.createElement("article");
-        article.className = "message";
-        const header = document.createElement("div");
-        header.className = "message-meta";
-        const author = document.createElement("strong");
-        author.textContent = displayName(
-            message.author_username,
-            message.author_nickname
-        );
-        const avatar = document.createElement("span");
-        avatar.className = "message-avatar";
-        renderAvatar(avatar, message.author_avatar_data, message.author_username);
-        const time = document.createElement("time");
-        time.dateTime = message.created_at;
-        const date = new Date(message.created_at);
-        time.textContent = Number.isNaN(date.getTime()) ?
-            "" :
-            date.toLocaleString([], { dateStyle: "short", timeStyle: "short" });
-        header.append(avatar, author, time);
-        article.append(header);
+        if (!previousMessage || !sameAuthorAndMinute(previousMessage, message)) {
+            article = document.createElement("article");
+            article.className = "message";
+            const header = document.createElement("div");
+            header.className = "message-meta";
+            const author = document.createElement("strong");
+            author.textContent = displayName(
+                message.author_username,
+                message.author_nickname
+            );
+            const avatar = document.createElement("span");
+            avatar.className = "message-avatar";
+            renderAvatar(avatar, message.author_avatar_data, message.author_username);
+            const time = document.createElement("time");
+            time.dateTime = message.created_at;
+            const date = new Date(message.created_at);
+            time.textContent = Number.isNaN(date.getTime()) ?
+                "" :
+                date.toLocaleString([], { dateStyle: "short", timeStyle: "short" });
+            header.append(avatar, author, time);
+            article.append(header);
+            messageList.append(article);
+        }
         if (message.content) {
             const content = document.createElement("p");
             if (state.profile.highlight_tags) {
@@ -401,11 +430,43 @@ function renderMessages() {
             });
             article.append(attachment);
         }
-        messageList.append(article);
+        previousMessage = message;
     }
     if (shouldScroll) {
         messageList.scrollTop = messageList.scrollHeight;
     }
+}
+
+function sameAuthorAndMinute(left, right) {
+    if (left.author_id !== right.author_id) {
+        return false;
+    }
+    const leftDate = new Date(left.created_at);
+    const rightDate = new Date(right.created_at);
+    return !Number.isNaN(leftDate.getTime()) &&
+        !Number.isNaN(rightDate.getTime()) &&
+        leftDate.getFullYear() === rightDate.getFullYear() &&
+        leftDate.getMonth() === rightDate.getMonth() &&
+        leftDate.getDate() === rightDate.getDate() &&
+        leftDate.getHours() === rightDate.getHours() &&
+        leftDate.getMinutes() === rightDate.getMinutes();
+}
+
+function countWords(content) {
+    const trimmed = content.trim();
+    return trimmed ? trimmed.split(/\s+/).length : 0;
+}
+
+function updateMessageWarning() {
+    if (!Number.isInteger(state.messageWordLimit) || state.messageWordLimit < 1) {
+        messageWarning.textContent =
+            "The chat server's message word limit could not be loaded.";
+        return;
+    }
+    const wordCount = countWords(messageInput.value);
+    messageWarning.textContent = wordCount > state.messageWordLimit ?
+        `This message has ${wordCount} words; the limit is ${state.messageWordLimit}.` :
+        "";
 }
 
 function appendHighlightedTags(element, text) {
@@ -600,6 +661,11 @@ messageForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     const content = messageInput.value.trim();
     const file = attachmentInput.files[0];
+    if (Number.isInteger(state.messageWordLimit) &&
+        countWords(content) > state.messageWordLimit) {
+        updateMessageWarning();
+        return;
+    }
     if (file) {
         if (!state.selectedServer || !state.selectedChannel) {
             showNotice("Choose a channel before sending a file.");
@@ -647,7 +713,10 @@ messageForm.addEventListener("submit", async (event) => {
     }
     state.websocket.send(JSON.stringify({ content }));
     messageInput.value = "";
+    updateMessageWarning();
 });
+
+messageInput.addEventListener("input", updateMessageWarning);
 
 attachmentInput.addEventListener("change", () => {
     const file = attachmentInput.files[0];
@@ -762,6 +831,8 @@ let avatarReadVersion = 0;
 document.getElementById("open-settings").addEventListener("click", () => {
     settingsForm.elements.nickname.value = state.profile.nickname;
     settingsForm.elements.theme.value = state.profile.theme;
+    settingsForm.elements.message_density.value = state.profile.message_density;
+    settingsForm.elements.accent_color.value = state.profile.accent_color;
     settingsForm.elements.highlight_tags.checked = state.profile.highlight_tags;
     settingsForm.elements.notifications_enabled.checked =
         state.profile.notifications_enabled;
@@ -770,6 +841,7 @@ document.getElementById("open-settings").addEventListener("click", () => {
     avatarReadPending = false;
     avatarReadVersion++;
     settingsMessage.textContent = "";
+    renderAccountProfile();
     settingsDialog.showModal();
 });
 
@@ -796,6 +868,11 @@ profilePictureInput.addEventListener("change", () => {
         }
         pendingAvatarData = reader.result;
         avatarReadPending = false;
+        renderAvatar(
+            document.getElementById("profile-avatar-preview"),
+            pendingAvatarData,
+            state.user && state.user.username || "Signed in"
+        );
         settingsMessage.textContent = "Profile picture ready to save.";
     });
     reader.addEventListener("error", () => {
@@ -814,7 +891,18 @@ document.getElementById("clear-profile-picture").addEventListener("click", () =>
     pendingAvatarData = null;
     avatarReadPending = false;
     avatarReadVersion++;
+    renderAvatar(
+        document.getElementById("profile-avatar-preview"),
+        null,
+        state.user && state.user.username || "Signed in"
+    );
     settingsMessage.textContent = "Profile picture will be removed when saved.";
+});
+
+settingsForm.elements.nickname.addEventListener("input", () => {
+    const username = state.user && state.user.username || "Signed in";
+    document.getElementById("profile-name-preview").textContent =
+        displayName(username, settingsForm.elements.nickname.value.trim());
 });
 
 settingsForm.addEventListener("submit", async (event) => {
@@ -841,6 +929,8 @@ settingsForm.addEventListener("submit", async (event) => {
         const updates = {
             nickname: settingsForm.elements.nickname.value.trim(),
             theme: settingsForm.elements.theme.value,
+            accent_color: settingsForm.elements.accent_color.value,
+            message_density: settingsForm.elements.message_density.value,
             highlight_tags: settingsForm.elements.highlight_tags.checked,
             notifications_enabled: notificationsEnabled
         };

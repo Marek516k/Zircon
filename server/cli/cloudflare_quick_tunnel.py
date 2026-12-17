@@ -3,7 +3,9 @@ import os
 import signal
 import sys
 import time
+from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from zircon_server.tunnel import CloudflareQuickTunnel
 
 

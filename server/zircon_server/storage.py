@@ -37,6 +37,8 @@ class Database:
                     nickname TEXT NOT NULL DEFAULT '',
                     avatar_data TEXT,
                     theme TEXT NOT NULL DEFAULT 'light',
+                    accent_color TEXT NOT NULL DEFAULT 'green',
+                    message_density TEXT NOT NULL DEFAULT 'comfortable',
                     highlight_tags INTEGER NOT NULL DEFAULT 1,
                     notifications_enabled INTEGER NOT NULL DEFAULT 0
                 );
@@ -93,6 +95,8 @@ class Database:
                 "nickname": "TEXT NOT NULL DEFAULT ''",
                 "avatar_data": "TEXT",
                 "theme": "TEXT NOT NULL DEFAULT 'light'",
+                "accent_color": "TEXT NOT NULL DEFAULT 'green'",
+                "message_density": "TEXT NOT NULL DEFAULT 'comfortable'",
                 "highlight_tags": "INTEGER NOT NULL DEFAULT 1",
                 "notifications_enabled": "INTEGER NOT NULL DEFAULT 0",
             }
@@ -170,7 +174,8 @@ class Database:
         with self.connect() as connection:
             row = connection.execute(
                 """
-                SELECT nickname, avatar_data, theme, highlight_tags,
+                SELECT nickname, avatar_data, theme, accent_color, message_density,
+                       highlight_tags,
                        notifications_enabled
                 FROM users WHERE id = ?
                 """,
@@ -182,6 +187,8 @@ class Database:
             "nickname": row["nickname"],
             "avatar_data": row["avatar_data"],
             "theme": row["theme"],
+            "accent_color": row["accent_color"],
+            "message_density": row["message_density"],
             "highlight_tags": bool(row["highlight_tags"]),
             "notifications_enabled": bool(row["notifications_enabled"]),
         }
@@ -191,6 +198,8 @@ class Database:
             "nickname": "nickname",
             "avatar_data": "avatar_data",
             "theme": "theme",
+            "accent_color": "accent_color",
+            "message_density": "message_density",
             "highlight_tags": "highlight_tags",
             "notifications_enabled": "notifications_enabled",
         }

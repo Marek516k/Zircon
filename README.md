@@ -13,6 +13,12 @@ Build on the target operating system; PyInstaller does not cross-compile.
 
 The Linux executable is written to `server/dist/ZirconServer`. Its persistent data is stored in `$XDG_DATA_HOME/ZirconServer`, or `~/.local/share/ZirconServer` when `XDG_DATA_HOME` is unset.
 
+When running the server from source, its default database is `server/database/zircon.sqlite3`. Set `ZIRCON_DATABASE` to use a different path.
+
+## Server network security
+
+The server listens on `127.0.0.1` by default, so it is reachable only from the same machine. The client permits plain HTTP only for loopback addresses; use HTTPS for any remote server so passwords, session tokens, and chat traffic are encrypted in transit. For remote access, put the server behind a TLS-enabled reverse proxy or use the HTTPS Cloudflare Quick Tunnel. Set `ZIRCON_HOST` only when the server must listen on a different interface, and do not expose its plain-HTTP listener to untrusted networks.
+
 ## Temporary Cloudflare tunnel
 
 Install `cloudflared` and ensure it is available on `PATH`, then start Zircon's console and run:
@@ -26,10 +32,10 @@ The generated `https://*.trycloudflare.com` URL is printed in the console and sh
 To start a tunnel without the operations console, run:
 
 ```bash
-python server/cloudflare_quick_tunnel.py
+python server/cli/cloudflare_quick_tunnel.py
 ```
 
-Use `tunnel stop` or press Ctrl+C to stop it. Quick Tunnels are temporary public endpoints and are not suitable as a production hosting configuration.
+Use `tunnel stop` or press Ctrl+C even tho just closing the server cli will also stop the quick tunnel. Quick Tunnels are temporary public endpoints and are not suitable as a production hosting configuration which is why ill be adding a tailscale option.
 
 ## File sharing and message limits
 
@@ -44,7 +50,7 @@ settings set word-limit 120
 settings set file-size 25
 ```
 
-`cooldown` is the minimum number of seconds between messages from one member in a chat server (0-3600; default 0). `word-limit` is the maximum whitespace-separated words per message (1-4000; default 500). `file-size` is the maximum attachment size in MB (1-100; default 10). Settings are persisted in the server database and apply to all chat spaces hosted by that Zircon instance.
+`cooldown` is the minimum number of seconds between messages from one member in a chat server (0-3600; default 0). `word-limit` is the maximum whitespace-separated words per message (1-4000; default 500). `file-size` is the maximum attachment size in MB (1-100; default 10). Settings are persisted in the server database and apply to all chat spaces hosted by that Zircon instance. The chat composer warns when a message exceeds the configured word limit and prevents it from being sent. Consecutive messages from the same author within one minute are grouped together to reduce visual clutter.
 
 ## Server logs
 

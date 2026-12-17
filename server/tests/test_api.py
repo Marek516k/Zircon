@@ -11,7 +11,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from console_launcher import _data_directory
+from cli.console_launcher import _data_directory
 from zircon_server.app import create_app
 from zircon_server.console import OperationsConsole
 from zircon_server.console import run_console
@@ -137,6 +137,8 @@ class ChatServerApiTests(unittest.TestCase):
                 "nickname": "",
                 "avatar_data": None,
                 "theme": "light",
+                "accent_color": "green",
+                "message_density": "comfortable",
                 "highlight_tags": True,
                 "notifications_enabled": False,
             },
@@ -153,6 +155,8 @@ class ChatServerApiTests(unittest.TestCase):
                 "nickname": "  Zircon fan  ",
                 "avatar_data": avatar,
                 "theme": "abyss",
+                "accent_color": "violet",
+                "message_density": "compact",
                 "highlight_tags": False,
                 "notifications_enabled": True,
             },
@@ -164,6 +168,8 @@ class ChatServerApiTests(unittest.TestCase):
                 "nickname": "Zircon fan",
                 "avatar_data": avatar,
                 "theme": "abyss",
+                "accent_color": "violet",
+                "message_density": "compact",
                 "highlight_tags": False,
                 "notifications_enabled": True,
             },
@@ -218,6 +224,33 @@ class ChatServerApiTests(unittest.TestCase):
             json={"theme": "sunset"},
         )
         self.assertEqual(invalid_theme.status_code, 422)
+
+        invalid_accent = self.client.patch(
+            "/api/me/settings",
+            headers=headers,
+            json={"accent_color": "ultraviolet"},
+        )
+        self.assertEqual(invalid_accent.status_code, 422)
+
+        invalid_density = self.client.patch(
+            "/api/me/settings",
+            headers=headers,
+            json={"message_density": "tiny"},
+        )
+        self.assertEqual(invalid_density.status_code, 422)
+
+    def test_user_profile_settings_accept_additional_accent_colors(self):
+        token, _ = self.register("accent_user")
+        headers = self.auth(token)
+
+        for accent in ("cyan", "coral", "lime"):
+            response = self.client.patch(
+                "/api/me/settings",
+                headers=headers,
+                json={"accent_color": accent},
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["accent_color"], accent)
 
     def test_user_profile_settings_migrate_existing_user_tables(self):
         database_path = Path(self.temp_dir.name) / "legacy.sqlite3"

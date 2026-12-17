@@ -1,6 +1,7 @@
 # files
 instructions.txt
 url.txt
+FUNCTION_GUIDE.md
 .lite_workspace.lua
 
 # client
@@ -17,6 +18,6 @@ __pycache__/
 server/.venv/
 server/.build-venv/
 server/.build/
-server/zircon.sqlite3*
+server/database/zircon.sqlite3*
 auth_info.json
 __init__.py

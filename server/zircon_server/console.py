@@ -630,7 +630,7 @@ class OperationsConsole(cmd.Cmd):
 
 
 def run_console() -> None:
-    host = os.environ.get("ZIRCON_HOST", "0.0.0.0")
+    host = os.environ.get("ZIRCON_HOST", "127.0.0.1")
     port = int(os.environ.get("ZIRCON_PORT", "8000"))
     app = create_app()
     server = uvicorn.Server(

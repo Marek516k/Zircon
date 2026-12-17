@@ -28,8 +28,9 @@ build_directory="$server_directory/.build"
     --distpath "$output_directory" \
     --workpath "$build_directory/pyinstaller" \
     --specpath "$build_directory" \
+    --paths "$server_directory" \
     --collect-all uvicorn \
     --collect-all websockets \
-    "$server_directory/console_launcher.py"
+    "$server_directory/cli/console_launcher.py"
 
 echo "Built console-enabled server: $output_directory/ZirconServer"

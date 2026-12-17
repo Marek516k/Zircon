@@ -45,9 +45,10 @@ New-Item -ItemType Directory -Force -Path (Join-Path $serverDirectory ".build") 
     --distpath $outputDirectory `
     --workpath $workDirectory `
     --specpath (Join-Path $serverDirectory ".build") `
+    --paths $serverDirectory `
     --collect-all uvicorn `
     --collect-all websockets `
-    (Join-Path $serverDirectory "console_launcher.py")
+    (Join-Path $serverDirectory "cli\console_launcher.py")
 
 if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller failed to build ZirconServer.exe."

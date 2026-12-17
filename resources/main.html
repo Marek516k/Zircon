@@ -5,12 +5,13 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Zircon</title>
-    <link rel="stylesheet" href="main.css?v=3">
+    <link rel="stylesheet" href="main.css?v=8">
 </head>
 
 <body>
     <main id="neutralinoapp">
         <aside class="server-rail" aria-label="Chat servers">
+            <div class="brand-mark" aria-label="Zircon">Z</div>
             <div class="server-list" id="server-list" aria-label="Your servers"></div>
             <button class="server-add" id="open-server-dialog" type="button" aria-label="Add or join a server" title="Add or join a server">+</button>
         </aside>
@@ -40,9 +41,12 @@
             <div class="message-list" id="message-list" aria-live="polite">
                 <p class="empty-state">Choose a server and channel to get started.</p>
             </div>
+            <p class="message-warning" id="message-warning" role="status" aria-live="polite"></p>
             <form class="message-form" id="message-form">
                 <label class="visually-hidden" for="message-input">Write a message</label>
-                <input id="message-input" name="content" type="text" maxlength="2000" placeholder="Choose a channel to start chatting..." autocomplete="off" disabled>
+                <div class="message-input-wrap">
+                    <input id="message-input" name="content" type="text" maxlength="4000" placeholder="Choose a channel to start chatting..." autocomplete="off" disabled>
+                </div>
                 <input class="visually-hidden" id="attachment-input" type="file" disabled>
                 <label class="attachment-button" for="attachment-input" aria-label="Choose a file to attach" title="Choose a file to attach">+</label>
                 <span class="attachment-name" id="attachment-name" aria-live="polite"></span>
@@ -81,36 +85,136 @@
     </dialog>
 
     <dialog id="settings-dialog" class="app-dialog">
-        <form class="dialog-form" id="settings-form">
-            <h2>Profile settings</h2>
-            <label for="profile-nickname">Nickname</label>
-            <input id="profile-nickname" name="nickname" type="text" maxlength="24" placeholder="Use your username">
-            <label for="profile-picture">Profile picture</label>
-            <input id="profile-picture" name="avatar" type="file" accept="image/png,image/jpeg,image/webp,image/gif">
-            <span class="setting-hint">PNG, JPEG, WebP, or GIF; up to 256 KB.</span>
-            <button class="secondary-button" id="clear-profile-picture" type="button">Remove picture</button>
-            <label for="profile-theme">Theme</label>
-            <select id="profile-theme" name="theme">
-                <option value="light">Light (white)</option>
-                <option value="dark">Dark</option>
-                <option value="abyss">Abyss blue</option>
-            </select>
-            <label class="setting-toggle">
-                <input class="setting-checkbox" id="highlight-tags" name="highlight_tags" type="checkbox">
-                Highlight @tags in messages
-            </label>
-            <label class="setting-toggle">
-                <input class="setting-checkbox" id="notifications-enabled" name="notifications_enabled" type="checkbox">
-                Desktop notifications for @mentions in the open channel
-            </label>
-            <button type="submit" id="save-settings">Save settings</button>
-            <p class="dialog-message" id="settings-message" role="status"></p>
+        <form class="dialog-form settings-form" id="settings-form">
+            <header class="settings-heading">
+                <h2>Settings</h2>
+            </header>
+
+            <section class="settings-section" aria-labelledby="profile-settings-title">
+                <div class="settings-section-heading">
+                    <h3 id="profile-settings-title">Your profile</h3>
+                    <p>How you show up in conversations.</p>
+                </div>
+                <div class="profile-preview">
+                    <div class="profile-preview-avatar" id="profile-avatar-preview" aria-hidden="true">?</div>
+                    <div class="profile-preview-copy">
+                        <strong id="profile-name-preview">Your name</strong>
+                        <span>Profile preview</span>
+                    </div>
+                </div>
+                <div class="settings-field">
+                    <label for="profile-nickname">Nickname</label>
+                    <input id="profile-nickname" name="nickname" type="text" maxlength="24" placeholder="Use your username">
+                </div>
+                <div class="settings-field">
+                    <label for="profile-picture">Profile picture</label>
+                    <input id="profile-picture" name="avatar" type="file" accept="image/png,image/jpeg,image/webp,image/gif">
+                    <span class="setting-hint">PNG, JPEG, WebP, or GIF; up to 256 KB.</span>
+                    <button class="secondary-button" id="clear-profile-picture" type="button">Remove picture</button>
+                </div>
+            </section>
+
+            <section class="settings-section" aria-labelledby="appearance-settings-title">
+                <div class="settings-section-heading">
+                    <h3 id="appearance-settings-title">Appearance</h3>
+                    <p>Choose the look and feel of your chat.</p>
+                </div>
+                <div class="settings-grid">
+                    <div class="settings-field">
+                        <label for="profile-theme">Theme</label>
+                        <select id="profile-theme" name="theme">
+                            <option value="light">Light</option>
+                            <option value="dark">Dark</option>
+                            <option value="abyss">Abyss blue</option>
+                        </select>
+                    </div>
+                    <div class="settings-field">
+                        <label for="message-density">Message spacing</label>
+                        <select id="message-density" name="message_density">
+                            <option value="comfortable">Comfortable</option>
+                            <option value="compact">Compact</option>
+                        </select>
+                    </div>
+                </div>
+                <fieldset class="accent-picker">
+                    <legend>Accent color</legend>
+                    <div class="accent-options">
+                        <label class="accent-option accent-green">
+                            <input type="radio" name="accent_color" value="green">
+                            <span class="accent-swatch" aria-hidden="true"></span>
+                            <span>Mint</span>
+                        </label>
+                        <label class="accent-option accent-blue">
+                            <input type="radio" name="accent_color" value="blue">
+                            <span class="accent-swatch" aria-hidden="true"></span>
+                            <span>Blue</span>
+                        </label>
+                        <label class="accent-option accent-violet">
+                            <input type="radio" name="accent_color" value="violet">
+                            <span class="accent-swatch" aria-hidden="true"></span>
+                            <span>Violet</span>
+                        </label>
+                        <label class="accent-option accent-rose">
+                            <input type="radio" name="accent_color" value="rose">
+                            <span class="accent-swatch" aria-hidden="true"></span>
+                            <span>Rose</span>
+                        </label>
+                        <label class="accent-option accent-amber">
+                            <input type="radio" name="accent_color" value="amber">
+                            <span class="accent-swatch" aria-hidden="true"></span>
+                            <span>Amber</span>
+                        </label>
+                        <label class="accent-option accent-cyan">
+                            <input type="radio" name="accent_color" value="cyan">
+                            <span class="accent-swatch" aria-hidden="true"></span>
+                            <span>Cyan</span>
+                        </label>
+                        <label class="accent-option accent-coral">
+                            <input type="radio" name="accent_color" value="coral">
+                            <span class="accent-swatch" aria-hidden="true"></span>
+                            <span>Coral</span>
+                        </label>
+                        <label class="accent-option accent-lime">
+                            <input type="radio" name="accent_color" value="lime">
+                            <span class="accent-swatch" aria-hidden="true"></span>
+                            <span>Lime</span>
+                        </label>
+                    </div>
+                </fieldset>
+            </section>
+
+            <section class="settings-section" aria-labelledby="chat-settings-title">
+                <div class="settings-section-heading">
+                    <h3 id="chat-settings-title">Chat & notifications</h3>
+                    <p>Fine-tune what stands out and when you’re notified.</p>
+                </div>
+                <label class="setting-toggle">
+                    <span class="toggle-copy">
+                        <strong>Highlight @mentions</strong>
+                        <span>Make tags easier to spot in messages.</span>
+                    </span>
+                    <input class="setting-checkbox" id="highlight-tags" name="highlight_tags" type="checkbox">
+                </label>
+                <label class="setting-toggle">
+                    <span class="toggle-copy">
+                        <strong>Desktop notifications</strong>
+                        <span>Get notified when someone mentions you in the open channel.</span>
+                    </span>
+                    <input class="setting-checkbox" id="notifications-enabled" name="notifications_enabled" type="checkbox">
+                </label>
+            </section>
+
+            <footer class="settings-actions">
+                <p class="dialog-message" id="settings-message" role="status"></p>
+                <button type="submit" id="save-settings">Save changes</button>
+            </footer>
         </form>
-        <button class="dialog-close" type="button" data-close-dialog>Done</button>
+        <button class="dialog-close settings-done" type="button" data-close-dialog>Done</button>
     </dialog>
 
     <script src="js/neutralino.js"></script>
-    <script src="js/main.js?v=4"></script>
+    <script src="js/server_url.js?v=1"></script>
+    <script src="js/main.js?v=7"></script>
 
 </body>
 

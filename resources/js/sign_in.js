@@ -35,11 +35,7 @@ signinForm.addEventListener("submit", async(event) => {
     submitButton.disabled = true;
 
     try {
-        const serverUrl = serverUrlInput.value.trim().replace(/\/+$/, "");
-        const parsedUrl = new URL(serverUrl);
-        if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-            throw new Error("The chat server URL must start with http:// or https://.");
-        }
+        const serverUrl = normalizeServerUrl(serverUrlInput.value);
 
         const response = await fetch(
             `${serverUrl}/api/auth/${authMode === "login" ? "login" : "register"}`, {

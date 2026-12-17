@@ -60,6 +60,10 @@ class UserProfileInput(BaseModel):
     nickname: str | None = Field(default=None, max_length=24)
     avatar_data: str | None = Field(default=None, max_length=350_000)
     theme: Literal["light", "dark", "abyss"] | None = None
+    accent_color: Literal[
+        "green", "blue", "violet", "rose", "amber", "cyan", "coral", "lime"
+    ] | None = None
+    message_density: Literal["comfortable", "compact"] | None = None
     highlight_tags: bool | None = None
     notifications_enabled: bool | None = None
 
@@ -85,7 +89,8 @@ def create_app(
         )
 
     resolved_database = database_path or os.environ.get(
-        "ZIRCON_DATABASE", "zircon.sqlite3"
+        "ZIRCON_DATABASE",
+        str(Path(__file__).resolve().parents[1] / "database" / "zircon.sqlite3"),
     )
     database = Database(resolved_database)
     log_manager = configure_logging(database.path)
