@@ -11,6 +11,9 @@ Build on the target operating system; PyInstaller does not cross-compile.
 - Windows: run `.\server\windows_build.ps1` from PowerShell.
 - Linux: run `bash ./server/linux_build.sh`.
 
+On Ubuntu, install Python's virtual environment support first if it is missing:
+`sudo apt install python3-venv`.
+
 The Linux executable is written to `server/dist/ZirconServer`. Its persistent data is stored in `$XDG_DATA_HOME/ZirconServer`, or `~/.local/share/ZirconServer` when `XDG_DATA_HOME` is unset.
 
 When running the server from source, its default database is `server/database/zircon.sqlite3`. Set `ZIRCON_DATABASE` to use a different path.

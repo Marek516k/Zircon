@@ -11,8 +11,8 @@ cd "$server_directory"
 
 build_environment="$server_directory/.build-venv"
 build_python="$build_environment/bin/python"
-if [[ ! -x "$build_python" ]]; then
-    python3 -m venv "$build_environment"
+if [[ ! -x "$build_python" ]] || ! "$build_python" -m pip --version >/dev/null 2>&1; then
+    python3 -m venv --clear "$build_environment"
 fi
 
 "$build_python" -m pip install -r requirements-build.txt
