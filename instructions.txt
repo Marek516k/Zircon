@@ -1,0 +1,33 @@
+Zircon quick start:
+ - you will probably need admin permissions to install/open these
+
+Windows PowerShell:
+    winget install Python.Python.3.12
+    cd server
+    python -m venv .venv
+    .\.venv\Scripts\python -m pip install -r requirements.txt
+    .\.venv\Scripts\python -m zircon_server console
+
+Linux or macOS:
+    sudo apt install python3 python3-venv
+    cd server
+    python3 -m venv .venv
+    .venv/bin/python -m pip install -r requirements.txt
+    .venv/bin/python -m zircon_server console
+
+The server runs at http://127.0.0.1:8000. In the console, type "help" to see
+available commands and "exit" or use ctrl + c, to stop the server.
+
+Build the server .exe file:
+    Windows: .\server\windows_build.ps1
+    Linux:   bash ./server/linux_build.sh
+
+app (frontend) is located at:
+    Zircon\dist\Zircon (choose based on your OS)
+
+Global chat (Cloudflare Quick Tunnel):
+    Install cloudflared separately and make sure it is on your PATH. It is an
+    external program, not a Python package, so it is not listed in
+    requirements.txt. Quick Tunnels do not require a Cloudflare account.
+    In the Zircon console, run "tunnel start" to create a temporary public URL which will allow you to connect globally.
+    Just replace the local ip with the one generated in your CLI when logging in.
