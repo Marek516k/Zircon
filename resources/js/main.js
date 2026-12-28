@@ -26,6 +26,12 @@ const serverName = document.getElementById("server-name");
 const channelHeading = document.getElementById("channel-heading");
 const connectionStatus = document.getElementById("connection-status");
 const messageList = document.getElementById("message-list");
+const loadOlderMessagesButton = document.getElementById("load-older-messages");
+const messageSearchForm = document.getElementById("message-search-form");
+const messageSearchInput = document.getElementById("message-search-input");
+const messageSearchStatus = document.getElementById("message-search-status");
+const clearMessageSearchButton =
+    document.getElementById("clear-message-search");
 const messageForm = document.getElementById("message-form");
 const messageInput = document.getElementById("message-input");
 const messageWarning = document.getElementById("message-warning");
@@ -54,7 +60,10 @@ const state = {
         highlight_tags: true,
         notifications_enabled: false
     },
-    messages: new Map()
+        messages: new Map(),
+        historyHasMore: false,
+        historyLoading: false,
+        searchActive: false
 };
 
 if (!apiUrl || !accessToken) {
@@ -161,12 +170,19 @@ async function startApp() {
 async function refreshServers(deletedServerId) {
     try {
         const servers = await apiRequest("/servers");
+        const selectedServerId = state.selectedServer && state.selectedServer.id;
         state.servers = servers;
+        if (selectedServerId && selectedServerId !== deletedServerId) {
+            state.selectedServer =
+                servers.find((server) => server.id === selectedServerId) || null;
+        }
+        updateServerControls();
         if (state.selectedServer && state.selectedServer.id === deletedServerId) {
             state.selectedServer = null;
             state.selectedChannel = null;
             state.channels = [];
             disconnectWebSocket();
+            updateServerControls();
             state.messages.clear();
             renderServers();
             channelList.replaceChildren();
@@ -189,11 +205,12 @@ async function refreshServers(deletedServerId) {
     }
 }
 
-async function refreshChannels(deletedChannelId) {
+async function refreshChannels() {
     if (!state.selectedServer) {
         return;
     }
     const serverId = state.selectedServer.id;
+    const selectedChannelName = state.selectedChannel && state.selectedChannel.name;
     try {
         const channels = await apiRequest(`/servers/${serverId}/channels`);
         if (!state.selectedServer || state.selectedServer.id !== serverId) {
@@ -201,17 +218,23 @@ async function refreshChannels(deletedChannelId) {
         }
         state.channels = channels;
         renderChannels(channels);
-        if (state.selectedChannel && state.selectedChannel.id === deletedChannelId) {
+        const selectedChannel = channels.find(
+            (channel) => channel.name === selectedChannelName
+        );
+        if (selectedChannel) {
+            await selectChannel(selectedChannel);
+        } else if (channels.length) {
+            await selectChannel(channels[0]);
+        } else {
             state.selectedChannel = null;
             disconnectWebSocket();
             state.messages.clear();
-            if (channels.length) {
-                await selectChannel(channels[0]);
-            } else {
-                channelHeading.textContent = "Choose a channel";
-                connectionStatus.textContent = "Create a channel to start chatting.";
-                setEmptyState("Create a channel to start chatting.");
-            }
+            messageInput.disabled = true;
+            attachmentInput.disabled = true;
+            sendButton.disabled = true;
+            channelHeading.textContent = "Choose a channel";
+            connectionStatus.textContent = "Create a channel to start chatting.";
+            setEmptyState("Create a channel to start chatting.");
         }
     } catch (error) {
         showNotice(error.message);
@@ -276,19 +299,35 @@ function renderServers() {
     }
 }
 
+function updateServerControls() {
+    const isOwner = Boolean(
+        state.selectedServer &&
+        state.user &&
+        state.selectedServer.owner_id === state.user.id
+    );
+    document.getElementById("manage-server").hidden = !isOwner;
+    document.getElementById("open-channel-dialog").disabled = !isOwner;
+}
+
 async function selectServer(server) {
     state.selectedServer = server;
     state.selectedChannel = null;
     state.selectionVersion++;
     disconnectWebSocket();
     state.messages.clear();
+    state.historyHasMore = false;
+    state.searchActive = false;
+    messageSearchInput.value = "";
+    messageSearchInput.disabled = false;
+    messageSearchStatus.textContent = "";
+    updateHistoryControls();
     serverName.textContent = server.name;
     channelHeading.textContent = "Choose a channel";
     connectionStatus.textContent = "Loading channels...";
     messageInput.disabled = true;
     attachmentInput.disabled = true;
     sendButton.disabled = true;
-    document.getElementById("open-channel-dialog").disabled = false;
+    updateServerControls();
     renderServers();
     channelList.replaceChildren();
     setEmptyState("Choose a channel to see its messages.");
@@ -333,6 +372,13 @@ async function selectChannel(channel) {
     state.selectedChannel = channel;
     disconnectWebSocket();
     state.messages.clear();
+    state.historyHasMore = false;
+    state.searchActive = false;
+    state.historyLoading = false;
+    messageSearchInput.value = "";
+    messageSearchInput.disabled = false;
+    messageSearchStatus.textContent = "";
+    updateHistoryControls();
     renderChannels(state.channels);
     channelHeading.textContent = `# ${channel.name}`;
     connectionStatus.textContent = "Loading messages...";
@@ -344,7 +390,7 @@ async function selectChannel(channel) {
 
     try {
         const messages = await apiRequest(
-            `/servers/${state.selectedServer.id}/channels/${channel.id}/messages`
+            `/servers/${state.selectedServer.id}/channels/${channel.id}/messages?limit=50`
         );
         if (version !== state.selectionVersion) {
             return;
@@ -352,6 +398,8 @@ async function selectChannel(channel) {
         for (const message of messages) {
             state.messages.set(message.id, message);
         }
+        state.historyHasMore = messages.length === 50;
+        updateHistoryControls();
         renderMessages();
         connectionStatus.textContent = "Connecting to chat...";
         connectWebSocket(state.selectedServer.id, channel.id);
@@ -359,6 +407,62 @@ async function selectChannel(channel) {
         if (version === state.selectionVersion) {
             connectionStatus.textContent = "Could not load messages.";
             showNotice(error.message);
+        }
+    }
+}
+
+function updateHistoryControls() {
+    loadOlderMessagesButton.hidden =
+        !state.selectedChannel || !state.historyHasMore || state.searchActive;
+    loadOlderMessagesButton.disabled = state.historyLoading;
+    clearMessageSearchButton.hidden = !state.searchActive;
+    messageSearchInput.disabled = !state.selectedChannel;
+    const searchButton = messageSearchForm.querySelector('button[type="submit"]');
+    searchButton.disabled = !state.selectedChannel;
+}
+
+async function loadOlderMessages() {
+    if (!state.selectedServer || !state.selectedChannel ||
+        !state.historyHasMore || state.historyLoading || state.searchActive) {
+        return;
+    }
+    const serverId = state.selectedServer.id;
+    const channelId = state.selectedChannel.id;
+    const version = state.selectionVersion;
+    let oldestMessageId = Infinity;
+    for (const messageId of state.messages.keys()) {
+        oldestMessageId = Math.min(oldestMessageId, messageId);
+    }
+    if (!Number.isFinite(oldestMessageId)) {
+        state.historyHasMore = false;
+        updateHistoryControls();
+        return;
+    }
+    const previousHeight = messageList.scrollHeight;
+    const previousTop = messageList.scrollTop;
+    state.historyLoading = true;
+    updateHistoryControls();
+    try {
+        const messages = await apiRequest(
+            `/servers/${serverId}/channels/${channelId}/messages` +
+            `?limit=50&before_id=${oldestMessageId}`
+        );
+        if (version !== state.selectionVersion) {
+            return;
+        }
+        for (const message of messages) {
+            state.messages.set(message.id, message);
+        }
+        state.historyHasMore = messages.length === 50;
+        renderMessages();
+        messageList.scrollTop =
+            previousTop + messageList.scrollHeight - previousHeight;
+    } catch (error) {
+        showNotice(error.message);
+    } finally {
+        if (version === state.selectionVersion) {
+            state.historyLoading = false;
+            updateHistoryControls();
         }
     }
 }
@@ -593,15 +697,31 @@ function connectWebSocket(serverId, channelId) {
             connectionStatus.textContent = "Connected";
             void refreshMessageHistory(serverId, channelId);
         } else if (payload.type === "message" && payload.message) {
-            state.messages.set(payload.message.id, payload.message);
-            renderMessages();
+            if (!state.searchActive) {
+                state.messages.set(payload.message.id, payload.message);
+                renderMessages();
+            }
             notifyForMessage(payload.message);
+        } else if (payload.type === "data_restored") {
+            state.websocket = null;
+            websocket.close(4404, "The server database was restored.");
+            window.location.reload();
         } else if (payload.type === "server_deleted") {
             websocket.close(4404, "This chat server was deleted.");
             void refreshServers(serverId);
         } else if (payload.type === "channel_deleted") {
             websocket.close(4404, "This channel was deleted.");
-            void refreshChannels(channelId);
+            void refreshChannels();
+        } else if (payload.type === "channels_changed") {
+            state.websocket = null;
+            websocket.close(4404, "The channel list changed.");
+            void refreshChannels();
+        } else if (payload.type === "membership_removed") {
+            state.websocket = null;
+            websocket.close(4403, "You are no longer a member.");
+            void refreshServers(serverId);
+        } else if (payload.type === "server_updated") {
+            void refreshServers();
         } else if (payload.type === "error") {
             showNotice(payload.detail || "The chat server rejected that message.");
         }
@@ -636,14 +756,72 @@ async function refreshMessageHistory(serverId, channelId) {
             state.selectedChannel && state.selectedChannel.id !== channelId) {
             return;
         }
+        if (state.searchActive) {
+            return;
+        }
         for (const message of messages) {
             state.messages.set(message.id, message);
         }
+        state.historyHasMore = messages.length === 50;
+        updateHistoryControls();
         renderMessages();
     } catch (error) {
         showNotice(error.message);
     }
 }
+
+messageSearchForm.addEventListener("submit", async(event) => {
+    event.preventDefault();
+    if (!state.selectedServer || !state.selectedChannel) {
+        return;
+    }
+    const query = messageSearchInput.value.trim();
+    if (!query) {
+        messageSearchStatus.textContent = "Enter a search term.";
+        return;
+    }
+    const serverId = state.selectedServer.id;
+    const channelId = state.selectedChannel.id;
+    const version = state.selectionVersion;
+    const searchButton = messageSearchForm.querySelector('button[type="submit"]');
+    searchButton.disabled = true;
+    messageSearchStatus.textContent = "Searching...";
+    try {
+        const messages = await apiRequest(
+            `/servers/${serverId}/channels/${channelId}/messages/search` +
+            `?q=${encodeURIComponent(query)}`
+        );
+        if (version !== state.selectionVersion) {
+            return;
+        }
+        state.searchActive = true;
+        state.historyHasMore = false;
+        state.messages.clear();
+        for (const message of messages) {
+            state.messages.set(message.id, message);
+        }
+        messageSearchStatus.textContent =
+            `${messages.length} result${messages.length === 1 ? "" : "s"}.`;
+        updateHistoryControls();
+        renderMessages();
+    } catch (error) {
+        messageSearchStatus.textContent = error.message;
+    } finally {
+        if (version === state.selectionVersion) {
+            updateHistoryControls();
+        }
+    }
+});
+
+clearMessageSearchButton.addEventListener("click", () => {
+    if (state.selectedChannel) {
+        void selectChannel(state.selectedChannel);
+    }
+});
+
+loadOlderMessagesButton.addEventListener("click", () => {
+    void loadOlderMessages();
+});
 
 function disconnectWebSocket() {
     if (state.reconnectTimer !== null) {
@@ -820,6 +998,172 @@ document.getElementById("create-channel-form").addEventListener("submit", async(
     }
 });
 
+const serverManagementDialog =
+    document.getElementById("server-management-dialog");
+const inviteCodeInput = document.getElementById("server-invite-code");
+const inviteMessage = document.getElementById("invite-message");
+const memberMessage = document.getElementById("member-message");
+const channelManagementMessage =
+    document.getElementById("channel-management-message");
+
+document.getElementById("manage-server").addEventListener("click", () => {
+    void loadServerManagement();
+});
+
+async function loadServerManagement() {
+    if (!state.selectedServer) {
+        return;
+    }
+    const serverId = state.selectedServer.id;
+    inviteMessage.textContent = "";
+    memberMessage.textContent = "";
+    channelManagementMessage.textContent = "";
+    try {
+        const [invite, members, channels] = await Promise.all([
+            apiRequest(`/servers/${serverId}/invite`),
+            apiRequest(`/servers/${serverId}/members`),
+            apiRequest(`/servers/${serverId}/channels`)
+        ]);
+        if (!state.selectedServer || state.selectedServer.id !== serverId) {
+            return;
+        }
+        inviteCodeInput.value = invite.invite_code;
+        renderServerMembers(members, state.selectedServer);
+        renderManagedChannels(channels, serverId);
+        if (!serverManagementDialog.open) {
+            serverManagementDialog.showModal();
+        }
+    } catch (error) {
+        showNotice(error.message);
+    }
+}
+
+function renderServerMembers(members, server) {
+    const memberList = document.getElementById("server-members");
+    const ownerSelect = document.getElementById("transfer-owner");
+    memberList.replaceChildren();
+    ownerSelect.replaceChildren();
+    for (const member of members) {
+        const row = document.createElement("div");
+        row.className = "management-row";
+        const name = document.createElement("span");
+        name.textContent = `${displayName(member.username, member.nickname)}${
+            member.id === server.owner_id ? " (owner)" : ""
+        }`;
+        row.append(name);
+        if (member.id !== server.owner_id) {
+            const removeButton = document.createElement("button");
+            removeButton.type = "button";
+            removeButton.textContent = "Remove";
+            removeButton.addEventListener("click", () => {
+                void removeServerMember(server.id, member);
+            });
+            row.append(removeButton);
+
+            const option = document.createElement("option");
+            option.value = String(member.id);
+            option.textContent = member.username;
+            ownerSelect.append(option);
+        }
+        memberList.append(row);
+    }
+    document.getElementById("transfer-ownership").disabled =
+        ownerSelect.options.length === 0;
+}
+
+function renderManagedChannels(channels, serverId) {
+    const channelList = document.getElementById("server-channels");
+    channelList.replaceChildren();
+    for (const channel of channels) {
+        const row = document.createElement("div");
+        row.className = "management-row";
+        const name = document.createElement("span");
+        name.textContent = `# ${channel.name}`;
+        const deleteButton = document.createElement("button");
+        deleteButton.type = "button";
+        deleteButton.textContent = "Delete";
+        deleteButton.addEventListener("click", () => {
+            void deleteServerChannel(serverId, channel);
+        });
+        row.append(name, deleteButton);
+        channelList.append(row);
+    }
+}
+
+async function removeServerMember(serverId, member) {
+    if (!window.confirm(`Remove ${member.username} from this server?`)) {
+        return;
+    }
+    try {
+        await authorizedFetch(
+            `/servers/${serverId}/members/${member.id}`,
+            { method: "DELETE" }
+        );
+        await loadServerManagement();
+        memberMessage.textContent = `${member.username} was removed.`;
+    } catch (error) {
+        memberMessage.textContent = error.message;
+    }
+}
+
+async function deleteServerChannel(serverId, channel) {
+    if (!window.confirm(`Delete #${channel.name} and its message history?`)) {
+        return;
+    }
+    try {
+        await authorizedFetch(
+            `/servers/${serverId}/channels/${channel.id}`,
+            { method: "DELETE" }
+        );
+        await loadServerManagement();
+        channelManagementMessage.textContent = `#${channel.name} was deleted.`;
+    } catch (error) {
+        channelManagementMessage.textContent = error.message;
+    }
+}
+
+document.getElementById("regenerate-invite").addEventListener("click", async() => {
+    if (!state.selectedServer ||
+        !window.confirm("The current invite will stop working. Regenerate it?")) {
+        return;
+    }
+    try {
+        const invite = await apiRequest(
+            `/servers/${state.selectedServer.id}/invite/regenerate`,
+            { method: "POST" }
+        );
+        inviteCodeInput.value = invite.invite_code;
+        inviteMessage.textContent = "Invite code regenerated; the old code is invalid.";
+    } catch (error) {
+        inviteMessage.textContent = error.message;
+    }
+});
+
+document.getElementById("transfer-ownership").addEventListener("click", async() => {
+    if (!state.selectedServer) {
+        return;
+    }
+    const ownerSelect = document.getElementById("transfer-owner");
+    const memberId = Number(ownerSelect.value);
+    const member = ownerSelect.selectedOptions[0];
+    if (!member || !window.confirm(
+        `Transfer ownership to ${member.textContent}? You will lose owner controls.`
+    )) {
+        return;
+    }
+    try {
+        await apiRequest(`/servers/${state.selectedServer.id}/owner`, {
+            method: "PUT",
+            body: JSON.stringify({ user_id: memberId })
+        });
+        serverManagementDialog.close();
+        await refreshServers();
+        showNotice(`Server ownership transferred to ${member.textContent}.`);
+    } catch (error) {
+        memberMessage.textContent = error.message;
+    }
+});
+
 const settingsDialog = document.getElementById("settings-dialog");
 const settingsForm = document.getElementById("settings-form");
 const profilePictureInput = document.getElementById("profile-picture");
@@ -953,7 +1297,16 @@ settingsForm.addEventListener("submit", async (event) => {
     }
 });
 
-document.getElementById("logout-button").addEventListener("click", () => {
+document.getElementById("logout-button").addEventListener("click", async() => {
+    const button = document.getElementById("logout-button");
+    button.disabled = true;
+    try {
+        await authorizedFetch("/auth/logout", { method: "POST" });
+    } catch (error) {
+        showNotice(`Could not sign out safely: ${error.message}`);
+        button.disabled = false;
+        return;
+    }
     disconnectWebSocket();
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(USER_KEY);

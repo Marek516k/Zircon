@@ -125,6 +125,83 @@ class ChatServerApiTests(unittest.TestCase):
         )
         self.assertEqual(duplicate.status_code, 409)
 
+    def test_authentication_requests_are_limited_per_client_ip(self):
+        for _ in range(10):
+            response = self.client.post(
+                "/api/auth/login",
+                json={"username": "missing_user", "password": "secure-passphrase"},
+            )
+            self.assertEqual(response.status_code, 401)
+
+        limited = self.client.post(
+            "/api/auth/register",
+            json={"username": "limited_user", "password": "secure-passphrase"},
+        )
+        self.assertEqual(limited.status_code, 429)
+        self.assertGreaterEqual(int(limited.headers["retry-after"]), 1)
+
+    def test_health_checks_database_availability(self):
+        self.assertEqual(self.client.get("/health").json(), {"status": "ok"})
+        with patch.object(
+            self.app.state.database,
+            "connect",
+            side_effect=sqlite3.OperationalError("database unavailable"),
+        ):
+            unavailable = self.client.get("/health")
+        self.assertEqual(unavailable.status_code, 503)
+        self.assertEqual(unavailable.json()["detail"], "Database is unavailable.")
+
+    def test_logout_revokes_only_current_token_and_closes_its_websockets(self):
+        token, user = self.register("logout_user")
+        second_token = self.client.post(
+            "/api/auth/login",
+            json={"username": user["username"], "password": "secure-passphrase"},
+        ).json()["access_token"]
+        server = self.client.post(
+            "/api/servers", headers=self.auth(token), json={"name": "Logout"}
+        ).json()
+        channel = self.client.get(
+            f"/api/servers/{server['id']}/channels", headers=self.auth(token)
+        ).json()[0]
+
+        with self.client.websocket_connect(
+            f"/api/servers/{server['id']}/channels/{channel['id']}/ws"
+        ) as websocket:
+            websocket.send_json({"type": "authenticate", "token": token})
+            self.assertEqual(websocket.receive_json()["type"], "ready")
+            logout = self.client.post(
+                "/api/auth/logout", headers=self.auth(token)
+            )
+            self.assertEqual(logout.status_code, 204)
+            with self.assertRaises(WebSocketDisconnect) as disconnect:
+                websocket.receive_json()
+            self.assertEqual(disconnect.exception.code, 4401)
+
+        self.assertEqual(
+            self.client.get("/api/me", headers=self.auth(token)).status_code, 401
+        )
+        self.assertEqual(
+            self.client.get("/api/me", headers=self.auth(second_token)).status_code,
+            200,
+        )
+        restarted_app = create_app(
+            database_path=self.app.state.database.path,
+            secret_key="test-secret-key-for-zircon-tests",
+        )
+        with TestClient(restarted_app) as restarted_client:
+            self.assertEqual(
+                restarted_client.get(
+                    "/api/me", headers=self.auth(token)
+                ).status_code,
+                401,
+            )
+            self.assertEqual(
+                restarted_client.get(
+                    "/api/me", headers=self.auth(second_token)
+                ).status_code,
+                200,
+            )
+
     def test_user_profile_settings_are_private_persistent_and_used_in_messages(self):
         token, user = self.register("profile_user")
         headers = self.auth(token)
@@ -314,6 +391,232 @@ class ChatServerApiTests(unittest.TestCase):
         )
         self.assertEqual([item["id"] for item in guest_servers.json()], [server["id"]])
 
+    def test_message_history_paginates_and_searches_literal_terms(self):
+        token, user = self.register("history_user")
+        headers = self.auth(token)
+        server = self.client.post(
+            "/api/servers", headers=headers, json={"name": "History"}
+        ).json()
+        channel = self.client.get(
+            f"/api/servers/{server['id']}/channels", headers=headers
+        ).json()[0]
+        messages = [
+            self.app.state.database.create_message(
+                channel["id"], user["id"], content
+            )
+            for content in (
+                "first message",
+                "needle%literal match",
+                "latest message",
+            )
+        ]
+        path = (
+            f"/api/servers/{server['id']}/channels/{channel['id']}/messages"
+        )
+
+        latest_page = self.client.get(path, headers=headers, params={"limit": 2})
+        self.assertEqual(
+            [message["content"] for message in latest_page.json()],
+            ["needle%literal match", "latest message"],
+        )
+        older_page = self.client.get(
+            path,
+            headers=headers,
+            params={"limit": 2, "before_id": messages[1]["id"]},
+        )
+        self.assertEqual(
+            [message["content"] for message in older_page.json()],
+            ["first message"],
+        )
+        search = self.client.get(
+            f"{path}/search", headers=headers, params={"q": "NEEDLE%"}
+        )
+        self.assertEqual(
+            [message["content"] for message in search.json()],
+            ["needle%literal match"],
+        )
+
+    def test_console_database_backup_and_restore(self):
+        saved_token, _ = self.register("saved_user")
+        backup_path = Path(self.temp_dir.name) / "backups" / "zircon.sqlite3"
+        console, output = self.operations_console()
+
+        console.onecmd(f'backup "{backup_path}"')
+        self.assertTrue(backup_path.is_file())
+        self.assertIn("Database backup created:", output.getvalue())
+
+        revoked_after_backup = self.client.post(
+            "/api/auth/login",
+            json={"username": "saved_user", "password": "secure-passphrase"},
+        ).json()["access_token"]
+        self.client.post(
+            "/api/auth/logout", headers=self.auth(revoked_after_backup)
+        )
+        restored_away_token, _ = self.register("later_user")
+        console.onecmd(f'restore "{backup_path}"')
+        self.assertIn("Restore cancelled.", output.getvalue())
+        self.assertEqual(
+            self.client.get(
+                "/api/me", headers=self.auth(restored_away_token)
+            ).status_code,
+            200,
+        )
+        console.onecmd(f'restore "{backup_path}" --yes')
+        self.assertIn(f"Database restored from {backup_path}.", output.getvalue())
+        self.assertEqual(
+            self.client.get("/api/me", headers=self.auth(saved_token)).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.get(
+                "/api/me", headers=self.auth(restored_away_token)
+            ).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.get(
+                "/api/me", headers=self.auth(revoked_after_backup)
+            ).status_code,
+            401,
+        )
+
+    def test_owner_controls_channels_members_invites_and_ownership(self):
+        owner_token, owner = self.register("owner_user")
+        member_token, member = self.register("member_user")
+        outsider_token, outsider = self.register("outsider_user")
+        owner_headers = self.auth(owner_token)
+        member_headers = self.auth(member_token)
+        server = self.client.post(
+            "/api/servers", headers=owner_headers, json={"name": "Managed"}
+        ).json()
+        server_id = server["id"]
+        invite = server["invite_code"]
+        self.assertEqual(
+            self.client.post(
+                "/api/servers/join",
+                headers=member_headers,
+                json={"invite_code": invite},
+            ).status_code,
+            200,
+        )
+
+        member_channel = self.client.post(
+            f"/api/servers/{server_id}/channels",
+            headers=member_headers,
+            json={"name": "not-allowed"},
+        )
+        self.assertEqual(member_channel.status_code, 403)
+        self.assertEqual(
+            self.client.get(
+                f"/api/servers/{server_id}/members", headers=member_headers
+            ).status_code,
+            403,
+        )
+        listed_members = self.client.get(
+            f"/api/servers/{server_id}/members", headers=owner_headers
+        )
+        self.assertEqual(
+            {item["id"] for item in listed_members.json()},
+            {owner["id"], member["id"]},
+        )
+
+        channel = self.client.post(
+            f"/api/servers/{server_id}/channels",
+            headers=owner_headers,
+            json={"name": "temporary"},
+        ).json()
+        self.assertEqual(
+            self.client.delete(
+                f"/api/servers/{server_id}/channels/{channel['id']}",
+                headers=member_headers,
+            ).status_code,
+            403,
+        )
+
+        regenerated = self.client.post(
+            f"/api/servers/{server_id}/invite/regenerate",
+            headers=owner_headers,
+        ).json()["invite_code"]
+        self.assertNotEqual(regenerated, invite)
+        self.assertEqual(
+            self.client.post(
+                "/api/servers/join",
+                headers=self.auth(outsider_token),
+                json={"invite_code": invite},
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/servers/join",
+                headers=self.auth(outsider_token),
+                json={"invite_code": regenerated},
+            ).status_code,
+            200,
+        )
+
+        invalid_transfer = self.client.put(
+            f"/api/servers/{server_id}/owner",
+            headers=owner_headers,
+            json={"user_id": 999999},
+        )
+        self.assertEqual(invalid_transfer.status_code, 409)
+        transferred = self.client.put(
+            f"/api/servers/{server_id}/owner",
+            headers=owner_headers,
+            json={"user_id": member["id"]},
+        )
+        self.assertEqual(transferred.status_code, 200)
+        self.assertEqual(transferred.json()["owner_id"], member["id"])
+        self.assertEqual(
+            self.client.post(
+                f"/api/servers/{server_id}/channels",
+                headers=owner_headers,
+                json={"name": "old-owner-denied"},
+            ).status_code,
+            403,
+        )
+        with self.client.websocket_connect(
+            f"/api/servers/{server_id}/channels/1/ws"
+        ) as websocket:
+            websocket.send_json(
+                {"type": "authenticate", "token": outsider_token}
+            )
+            self.assertEqual(websocket.receive_json()["type"], "ready")
+            self.assertEqual(
+                self.client.delete(
+                    f"/api/servers/{server_id}/members/{outsider['id']}",
+                    headers=member_headers,
+                ).status_code,
+                204,
+            )
+            self.assertEqual(
+                websocket.receive_json()["type"], "membership_removed"
+            )
+            with self.assertRaises(WebSocketDisconnect) as disconnect:
+                websocket.receive_json()
+            self.assertEqual(disconnect.exception.code, 4403)
+        self.assertEqual(
+            self.client.get(
+                f"/api/servers/{server_id}/channels",
+                headers=self.auth(outsider_token),
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.delete(
+                f"/api/servers/{server_id}/channels/{channel['id']}",
+                headers=member_headers,
+            ).status_code,
+            204,
+        )
+        self.assertEqual(
+            [item["name"] for item in self.client.get(
+                f"/api/servers/{server_id}/channels", headers=member_headers
+            ).json()],
+            ["general"],
+        )
+
     def test_membership_is_required_to_read_chat(self):
         host_token, _ = self.register("host_user")
         outsider_token, _ = self.register("outsider")
@@ -373,8 +676,9 @@ class ChatServerApiTests(unittest.TestCase):
         console, output = self.operations_console()
 
         console.onecmd("settings")
-        self.assertIn("Message cooldown: 0 second(s)", output.getvalue())
+        self.assertIn("Message cooldown: 0.5 second(s)", output.getvalue())
         console.onecmd("settings set cooldown 5")
+        console.onecmd("settings set cooldown 0.5")
         console.onecmd("settings word-limit 120")
         console.onecmd("settings set file-size 4")
         console.onecmd("settings file-size 0")
@@ -385,7 +689,7 @@ class ChatServerApiTests(unittest.TestCase):
         self.assertEqual(
             settings.json(),
             {
-                "message_cooldown_seconds": 5,
+                "message_cooldown_seconds": 0.5,
                 "message_word_limit": 120,
                 "max_file_size_mb": 4,
             },
@@ -403,6 +707,43 @@ class ChatServerApiTests(unittest.TestCase):
                 ).json(),
                 settings.json(),
             )
+
+    def test_existing_zero_cooldown_migrates_once_to_half_second(self):
+        database_path = Path(self.temp_dir.name) / "old-settings.sqlite3"
+        connection = sqlite3.connect(database_path)
+        connection.execute(
+            """
+            CREATE TABLE server_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                message_cooldown_seconds INTEGER NOT NULL DEFAULT 0,
+                message_word_limit INTEGER NOT NULL DEFAULT 500,
+                max_file_size_mb INTEGER NOT NULL DEFAULT 10
+            )
+            """
+        )
+        connection.execute(
+            "INSERT INTO server_settings VALUES (1, 0, 500, 10)"
+        )
+        connection.commit()
+        connection.close()
+
+        app = create_app(
+            database_path=database_path,
+            secret_key="test-secret-key-for-zircon-tests",
+        )
+        self.assertEqual(
+            app.state.database.get_settings()["message_cooldown_seconds"], 0.5
+        )
+        app.state.database.update_setting("message_cooldown_seconds", 0)
+
+        restarted_app = create_app(
+            database_path=database_path,
+            secret_key="test-secret-key-for-zircon-tests",
+        )
+        self.assertEqual(
+            restarted_app.state.database.get_settings()["message_cooldown_seconds"],
+            0,
+        )
 
     def test_console_log_retention_saves_setting_and_prunes_old_text_logs(self):
         console, output = self.operations_console()
@@ -463,6 +804,7 @@ class ChatServerApiTests(unittest.TestCase):
         channel = self.client.get(
             f"/api/servers/{server['id']}/channels", headers=self.auth(token)
         ).json()[0]
+        self.app.state.database.update_setting("message_cooldown_seconds", 0)
         self.app.state.database.update_setting("max_file_size_mb", 1)
         files_path = (
             f"/api/servers/{server['id']}/channels/{channel['id']}/files"

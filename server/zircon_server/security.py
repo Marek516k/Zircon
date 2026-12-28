@@ -30,7 +30,11 @@ def verify_password(password: str, stored_hash: str) -> bool:
 
 def create_access_token(user_id: int, secret_key: str) -> str:
     payload = json.dumps(
-        {"sub": user_id, "exp": int(time.time()) + TOKEN_LIFETIME_SECONDS},
+        {
+            "sub": user_id,
+            "exp": int(time.time()) + TOKEN_LIFETIME_SECONDS,
+            "jti": secrets.token_urlsafe(24),
+        },
         separators=(",", ":"),
     ).encode("utf-8")
     encoded_payload = base64.urlsafe_b64encode(payload).rstrip(b"=").decode("ascii")

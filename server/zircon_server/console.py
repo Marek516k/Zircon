@@ -6,6 +6,8 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import TimeoutError
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import TextIO
 
 import uvicorn
@@ -45,6 +47,20 @@ async def _close_deleted_resource_connections(
             if event_type is not None:
                 await websocket.send_json({"type": event_type})
             await websocket.close(code=4404, reason=reason)
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+
+async def _notify_data_restored(app: FastAPI) -> None:
+    async with app.state.connections_lock:
+        connections = set()
+        for channel_connections in app.state.channel_connections.values():
+            connections.update(channel_connections)
+    for websocket in connections:
+        try:
+            await websocket.send_json({"type": "data_restored"})
+            await websocket.close(
+                code=4404, reason="The server database was restored."
+            )
         except (WebSocketDisconnect, RuntimeError):
             pass
 
@@ -226,6 +242,71 @@ class OperationsConsole(cmd.Cmd):
             self._write(f"Could not update log retention: {error}")
             return
         self._write(f"Log retention set to {days} day(s).")
+
+    def do_backup(self, argument: str) -> None:
+        """backup [destination]: create a consistent SQLite database backup."""
+        try:
+            parts = shlex.split(argument)
+            if len(parts) > 1:
+                raise ValueError
+        except ValueError:
+            self._write("Usage: backup [destination]")
+            return
+
+        if parts:
+            destination = Path(parts[0]).expanduser()
+        else:
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+            destination = (
+                self.app.state.database.path.parent
+                / "backups"
+                / f"zircon-{timestamp}.sqlite3"
+            )
+        try:
+            backup_path = self.app.state.database.backup_to(destination)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            self._write(f"Could not create database backup: {error}")
+            return
+        self._write(f"Database backup created: {backup_path}")
+
+    def do_restore(self, argument: str) -> None:
+        """restore <backup-file> [--yes]: replace the live database from a backup."""
+        try:
+            parts = shlex.split(argument)
+            confirm = "--yes" in parts
+            parts = [part for part in parts if part != "--yes"]
+            if len(parts) != 1:
+                raise ValueError
+        except ValueError:
+            self._write("Usage: restore <backup-file> [--yes]")
+            return
+        backup_path = Path(parts[0]).expanduser()
+        if not confirm:
+            self._write(
+                f"Replace the live database with {backup_path}? [y/N] "
+            )
+            if self.stdin.readline().strip().lower() not in ("y", "yes"):
+                self._write("Restore cancelled.")
+                return
+
+        try:
+            self.app.state.database.restore_from(backup_path)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            self._write(f"Could not restore database: {error}")
+            return
+
+        loop = self.app.state.event_loop
+        if loop is not None and loop.is_running():
+            future = asyncio.run_coroutine_threadsafe(
+                _notify_data_restored(self.app), loop
+            )
+            try:
+                future.result(timeout=5)
+            except TimeoutError:
+                self._write("Database restored, but active connections could not be closed.")
+            except RuntimeError as error:
+                self._write(f"Database restored, but connections could not be closed: {error}")
+        self._write(f"Database restored from {backup_path}.")
 
     def do_create(self, argument: str) -> None:
         """create <owner> "<name>": create a chat space and print its invite."""
@@ -548,7 +629,8 @@ class OperationsConsole(cmd.Cmd):
         if not parts:
             settings = self.app.state.database.get_settings()
             self._write(
-                f"Message cooldown: {settings['message_cooldown_seconds']} second(s)"
+                "Message cooldown: "
+                f"{settings['message_cooldown_seconds']:g} second(s)"
             )
             self._write(f"Word limit per message: {settings['message_word_limit']}")
             self._write(f"Maximum file size: {settings['max_file_size_mb']} MB")
@@ -563,7 +645,7 @@ class OperationsConsole(cmd.Cmd):
             return
 
         options = {
-            "cooldown": ("message_cooldown_seconds", 0, 3600, "seconds"),
+            "cooldown": ("message_cooldown_seconds", 0.0, 3600.0, "seconds"),
             "word-limit": ("message_word_limit", 1, 4000, "words"),
             "file-size": ("max_file_size_mb", 1, 100, "MB"),
         }
@@ -572,24 +654,36 @@ class OperationsConsole(cmd.Cmd):
             self._write("Choose cooldown, word-limit, or file-size.")
             return
         column, minimum, maximum, unit = options[name]
-        try:
-            value = int(raw_value)
-        except ValueError:
-            self._write(f"{name} must be a whole number.")
-            return
+        if name == "cooldown":
+            try:
+                value = float(raw_value)
+            except ValueError:
+                self._write("cooldown must be a number.")
+                return
+        else:
+            try:
+                value = int(raw_value)
+            except ValueError:
+                self._write(f"{name} must be a whole number.")
+                return
         if not minimum <= value <= maximum:
-            self._write(f"{name} must be between {minimum} and {maximum} {unit}.")
+            minimum_text = f"{minimum:g}" if isinstance(minimum, float) else minimum
+            maximum_text = f"{maximum:g}" if isinstance(maximum, float) else maximum
+            self._write(
+                f"{name} must be between {minimum_text} and {maximum_text} {unit}."
+            )
             return
 
+        displayed_value = f"{value:g}" if isinstance(value, float) else str(value)
         try:
             self.app.state.database.update_setting(column, value)
         except sqlite3.Error as error:
             self._write(f"Could not update server setting: {error}")
             return
         self.app.state.metrics.record_event(
-            f"Server setting {name} changed to {value} {unit} from console."
+            f"Server setting {name} changed to {displayed_value} {unit} from console."
         )
-        self._write(f"Updated {name} to {value} {unit}.")
+        self._write(f"Updated {name} to {displayed_value} {unit}.")
 
     def do_tunnel(self, argument: str) -> None:
         """tunnel [start|stop|status]: manage a temporary Cloudflare public URL."""

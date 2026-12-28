@@ -1,5 +1,7 @@
 import asyncio
 import base64
+from collections import deque
+import hashlib
 import logging
 import math
 import mimetypes
@@ -7,6 +9,8 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -30,6 +34,7 @@ from pydantic import BaseModel, Field
 from starlette.websockets import WebSocketDisconnect
 
 from .security import (
+    TOKEN_LIFETIME_SECONDS,
     create_access_token,
     decode_access_token,
     hash_password,
@@ -55,6 +60,9 @@ class JoinServerInput(BaseModel):
 
 class ChannelInput(BaseModel):
     name: str = Field(min_length=1, max_length=16)
+
+class OwnershipTransferInput(BaseModel):
+    user_id: int = Field(gt=0)
 
 class UserProfileInput(BaseModel):
     nickname: str | None = Field(default=None, max_length=24)
@@ -100,7 +108,11 @@ def create_app(
     app.state.secret_key = resolved_secret
     app.state.channel_connections = {}
     app.state.user_connections = {}
+    app.state.websocket_tokens = {}
+    app.state.websocket_channels = {}
     app.state.connections_lock = asyncio.Lock()
+    app.state.auth_requests = {}
+    app.state.auth_requests_lock = threading.Lock()
     app.state.event_loop = None
     app.state.metrics = ServerMetrics()
 
@@ -126,9 +138,15 @@ def create_app(
                 detail="Authentication required.",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        user_id = decode_access_token(
-            credentials.credentials, request.app.state.secret_key
-        )
+        token = credentials.credentials
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        if database.is_token_revoked(token_hash):
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or expired access token.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        user_id = decode_access_token(token, request.app.state.secret_key)
         user = request.app.state.database.get_user(user_id) if user_id else None
         if user is None:
             raise HTTPException(
@@ -136,11 +154,102 @@ def create_app(
                 detail="Invalid or expired access token.",
                 headers={"WWW-Authenticate": "Bearer"},
             )
+        request.state.token_hash = token_hash
         return _public_user(user)
 
     def require_membership(server_id: int, user_id: int) -> None:
         if not database.get_membership(server_id, user_id):
             raise HTTPException(status_code=404, detail="Chat server not found.")
+
+    def require_owner(server_id: int, user_id: int) -> None:
+        with database.connect() as connection:
+            server = connection.execute(
+                "SELECT owner_id FROM chat_servers WHERE id = ?", (server_id,)
+            ).fetchone()
+        if server is None:
+            raise HTTPException(status_code=404, detail="Chat server not found.")
+        if server["owner_id"] != user_id:
+            raise HTTPException(
+                status_code=403, detail="Only the server owner can manage this server."
+            )
+
+    def enforce_auth_rate_limit(request: Request) -> None:
+        client = request.client
+        client_ip = client.host if client is not None else "unknown"
+        now = time.monotonic()
+        window_seconds = 60
+        limit = 10
+        with app.state.auth_requests_lock:
+            attempts = app.state.auth_requests.setdefault(client_ip, deque())
+            while attempts and now - attempts[0] >= window_seconds:
+                attempts.popleft()
+            if len(attempts) >= limit:
+                retry_after = max(1, math.ceil(window_seconds - (now - attempts[0])))
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many authentication requests. Try again shortly.",
+                    headers={"Retry-After": str(retry_after)},
+                )
+            attempts.append(now)
+            if len(app.state.auth_requests) > 2000:
+                expired_ips = [
+                    ip
+                    for ip, ip_attempts in app.state.auth_requests.items()
+                    if not ip_attempts or now - ip_attempts[-1] >= window_seconds
+                ]
+                for ip in expired_ips:
+                    app.state.auth_requests.pop(ip, None)
+
+    def channel_ids_for_server(server_id: int) -> list[int]:
+        with database.connect() as connection:
+            return [
+                row["id"]
+                for row in connection.execute(
+                    "SELECT id FROM channels WHERE server_id = ?", (server_id,)
+                )
+            ]
+
+    def fetch_channel_messages(
+        server_id: int,
+        channel_id: int,
+        limit: int,
+        before_id: int | None = None,
+        search_query: str | None = None,
+    ) -> list[dict]:
+        conditions = ["channels.id = ?", "channels.server_id = ?"]
+        parameters: list[object] = [channel_id, server_id]
+        if before_id is not None:
+            conditions.append("messages.id < ?")
+            parameters.append(before_id)
+        if search_query is not None:
+            conditions.append("messages.content LIKE ? ESCAPE '!'")
+            escaped_query = (
+                search_query.replace("!", "!!")
+                .replace("%", "!%")
+                .replace("_", "!_")
+            )
+            parameters.append(f"%{escaped_query}%")
+        parameters.append(limit)
+        with database.connect() as connection:
+            messages = connection.execute(
+                f"""
+                SELECT messages.id, messages.channel_id, messages.author_id,
+                       users.username AS author_username,
+                       users.nickname AS author_nickname,
+                       users.avatar_data AS author_avatar_data, messages.content,
+                       messages.created_at, attachments.file_name,
+                       attachments.file_size
+                FROM messages
+                JOIN channels ON channels.id = messages.channel_id
+                JOIN users ON users.id = messages.author_id
+                LEFT JOIN attachments ON attachments.message_id = messages.id
+                WHERE {" AND ".join(conditions)}
+                ORDER BY messages.id DESC
+                LIMIT ?
+                """,
+                parameters,
+            ).fetchall()
+        return [dict(message) for message in reversed(messages)]
 
     def message_policy_error(
         author_id: int, server_id: int, content: str
@@ -173,10 +282,19 @@ def create_app(
 
     @app.get("/health")
     def health() -> dict:
+        try:
+            with database.connect() as connection:
+                connection.execute("SELECT 1").fetchone()
+        except sqlite3.Error as error:
+            logger.exception("Database health check failed.")
+            raise HTTPException(
+                status_code=503, detail="Database is unavailable."
+            ) from error
         return {"status": "ok"}
 
     @app.post("/api/auth/register", status_code=201)
-    def register(credentials: Credentials) -> dict:
+    def register(credentials: Credentials, request: Request) -> dict:
+        enforce_auth_rate_limit(request)
         username = credentials.username.strip()
         if not USERNAME_PATTERN.fullmatch(username):
             raise HTTPException(
@@ -205,7 +323,8 @@ def create_app(
         }
 
     @app.post("/api/auth/login")
-    def login(credentials: Credentials) -> dict:
+    def login(credentials: Credentials, request: Request) -> dict:
+        enforce_auth_rate_limit(request)
         with database.connect() as connection:
             user = connection.execute(
                 "SELECT id, username, password_hash FROM users WHERE username = ?",
@@ -220,6 +339,26 @@ def create_app(
             "token_type": "bearer",
             "user": _public_user(user),
         }
+
+    @app.post("/api/auth/logout", status_code=204)
+    async def logout(request: Request, user: dict = Depends(current_user)) -> Response:
+        token_hash = request.state.token_hash
+        database.revoke_token(
+            token_hash, int(time.time()) + TOKEN_LIFETIME_SECONDS
+        )
+        async with app.state.connections_lock:
+            connections = tuple(
+                websocket
+                for websocket, connected_token_hash
+                in app.state.websocket_tokens.items()
+                if connected_token_hash == token_hash
+            )
+        for websocket in connections:
+            try:
+                await websocket.close(code=4401, reason="Session signed out.")
+            except (WebSocketDisconnect, RuntimeError):
+                pass
+        return Response(status_code=204)
 
     @app.get("/api/me")
     def me(user: dict = Depends(current_user)) -> dict:
@@ -329,6 +468,96 @@ def create_app(
             )
         return _server_dict(server)
 
+    @app.get("/api/servers/{server_id}/members")
+    def list_server_members(
+        server_id: int, user: dict = Depends(current_user)
+    ) -> list[dict]:
+        require_owner(server_id, user["id"])
+        return database.get_server_members(server_id)
+
+    @app.delete("/api/servers/{server_id}/members/{member_id}", status_code=204)
+    async def remove_server_member(
+        server_id: int, member_id: int, user: dict = Depends(current_user)
+    ) -> Response:
+        require_owner(server_id, user["id"])
+        channel_ids = channel_ids_for_server(server_id)
+        try:
+            removed = database.remove_server_member(
+                server_id, user["id"], member_id
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except PermissionError as error:
+            raise HTTPException(status_code=403, detail=str(error)) from error
+        if not removed:
+            raise HTTPException(status_code=404, detail="Server member not found.")
+
+        async with app.state.connections_lock:
+            connections = tuple(
+                websocket
+                for websocket in app.state.user_connections.get(member_id, ())
+                if app.state.websocket_channels.get(websocket) in channel_ids
+            )
+        for websocket in connections:
+            try:
+                await websocket.send_json(
+                    {"type": "membership_removed", "server_id": server_id}
+                )
+                await websocket.close(
+                    code=4403, reason="You are no longer a member of this server."
+                )
+            except (WebSocketDisconnect, RuntimeError):
+                pass
+        return Response(status_code=204)
+
+    @app.put("/api/servers/{server_id}/owner")
+    async def transfer_server_ownership(
+        server_id: int,
+        payload: OwnershipTransferInput,
+        user: dict = Depends(current_user),
+    ) -> dict:
+        require_owner(server_id, user["id"])
+        try:
+            database.transfer_server_ownership(
+                server_id, user["id"], payload.user_id
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except PermissionError as error:
+            raise HTTPException(status_code=403, detail=str(error)) from error
+        await broadcast_server_event(
+            channel_ids_for_server(server_id), {"type": "server_updated"}
+        )
+        with database.connect() as connection:
+            server = connection.execute(
+                """
+                SELECT id, name, owner_id, created_at
+                FROM chat_servers WHERE id = ?
+                """,
+                (server_id,),
+            ).fetchone()
+        return _server_dict(server)
+
+    @app.get("/api/servers/{server_id}/invite")
+    def get_server_invite(
+        server_id: int, user: dict = Depends(current_user)
+    ) -> dict:
+        require_owner(server_id, user["id"])
+        invite_code = database.get_server_invite_code(server_id)
+        if invite_code is None:
+            raise HTTPException(status_code=404, detail="Chat server not found.")
+        return {"invite_code": invite_code}
+
+    @app.post("/api/servers/{server_id}/invite/regenerate")
+    def regenerate_server_invite(
+        server_id: int, user: dict = Depends(current_user)
+    ) -> dict:
+        require_owner(server_id, user["id"])
+        invite_code = database.regenerate_server_invite_code(server_id)
+        if invite_code is None:
+            raise HTTPException(status_code=404, detail="Chat server not found.")
+        return {"invite_code": invite_code}
+
     @app.get("/api/servers/{server_id}/channels")
     def list_channels(
         server_id: int, user: dict = Depends(current_user)
@@ -350,60 +579,73 @@ def create_app(
         payload: ChannelInput,
         user: dict = Depends(current_user),
     ) -> dict:
-        require_membership(server_id, user["id"])
+        require_owner(server_id, user["id"])
         name = payload.name.strip()
         if not name:
             raise HTTPException(status_code=422, detail="Channel name cannot be empty.")
         try:
-            with database.connect() as connection:
-                cursor = connection.execute(
-                    """
-                    INSERT INTO channels (server_id, name, created_at)
-                    VALUES (?, ?, ?)
-                    """,
-                    (server_id, name, utc_now()),
-                )
-                channel_id = cursor.lastrowid
-                channel = connection.execute(
-                    """
-                    SELECT id, server_id, name, created_at FROM channels WHERE id = ?
-                    """,
-                    (channel_id,),
-                ).fetchone()
+            channel = database.create_channel(server_id, user["id"], name)
         except sqlite3.IntegrityError as error:
             raise HTTPException(
                 status_code=409, detail="That channel already exists."
             ) from error
-        return dict(channel)
+        except ValueError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except PermissionError as error:
+            raise HTTPException(status_code=403, detail=str(error)) from error
+        return channel
+
+    @app.delete("/api/servers/{server_id}/channels/{channel_id}", status_code=204)
+    async def delete_channel(
+        server_id: int,
+        channel_id: int,
+        user: dict = Depends(current_user),
+    ) -> Response:
+        require_owner(server_id, user["id"])
+        channel_ids = channel_ids_for_server(server_id)
+        try:
+            deleted = database.delete_channel(server_id, channel_id, user["id"])
+        except ValueError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except PermissionError as error:
+            raise HTTPException(status_code=403, detail=str(error)) from error
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Channel not found.")
+        await close_channel_connections(channel_ids)
+        return Response(status_code=204)
 
     @app.get("/api/servers/{server_id}/channels/{channel_id}/messages")
     def list_messages(
         server_id: int,
         channel_id: int,
         limit: int = Query(default=50, ge=1, le=100),
+        before_id: int | None = Query(default=None, gt=0),
         user: dict = Depends(current_user),
     ) -> list[dict]:
         require_membership(server_id, user["id"])
-        with database.connect() as connection:
-            messages = connection.execute(
-                """
-                SELECT messages.id, messages.channel_id, messages.author_id,
-                       users.username AS author_username,
-                       users.nickname AS author_nickname,
-                       users.avatar_data AS author_avatar_data, messages.content,
-                       messages.created_at, attachments.file_name,
-                       attachments.file_size
-                FROM messages
-                JOIN channels ON channels.id = messages.channel_id
-                JOIN users ON users.id = messages.author_id
-                LEFT JOIN attachments ON attachments.message_id = messages.id
-                WHERE channels.id = ? AND channels.server_id = ?
-                ORDER BY messages.id DESC
-                LIMIT ?
-                """,
-                (channel_id, server_id, limit),
-            ).fetchall()
-        return [dict(message) for message in reversed(messages)]
+        return fetch_channel_messages(
+            server_id, channel_id, limit, before_id=before_id
+        )
+
+    @app.get(
+        "/api/servers/{server_id}/channels/{channel_id}/messages/search"
+    )
+    def search_messages(
+        server_id: int,
+        channel_id: int,
+        q: str = Query(min_length=1, max_length=80),
+        limit: int = Query(default=50, ge=1, le=100),
+        user: dict = Depends(current_user),
+    ) -> list[dict]:
+        require_membership(server_id, user["id"])
+        query = q.strip()
+        if not query:
+            raise HTTPException(
+                status_code=422, detail="Enter a search term."
+            )
+        return fetch_channel_messages(
+            server_id, channel_id, limit, search_query=query
+        )
 
     @app.post(
         "/api/servers/{server_id}/channels/{channel_id}/files", status_code=201
@@ -520,6 +762,37 @@ def create_app(
                         connection
                     )
 
+    async def broadcast_server_event(
+        channel_ids: list[int], payload: dict
+    ) -> None:
+        async with app.state.connections_lock:
+            connections = set()
+            for channel_id in channel_ids:
+                connections.update(
+                    app.state.channel_connections.get(channel_id, set())
+                )
+        for connection in connections:
+            try:
+                await connection.send_json(payload)
+            except (WebSocketDisconnect, RuntimeError):
+                pass
+
+    async def close_channel_connections(channel_ids: list[int]) -> None:
+        async with app.state.connections_lock:
+            connections = set()
+            for channel_id in channel_ids:
+                connections.update(
+                    app.state.channel_connections.get(channel_id, set())
+                )
+        for connection in connections:
+            try:
+                await connection.send_json({"type": "channels_changed"})
+                await connection.close(
+                    code=4404, reason="The server's channel list changed."
+                )
+            except (WebSocketDisconnect, RuntimeError):
+                pass
+
     @app.websocket("/api/servers/{server_id}/channels/{channel_id}/ws")
     async def chat_websocket(
         websocket: WebSocket, server_id: int, channel_id: int
@@ -534,11 +807,12 @@ def create_app(
         if not isinstance(auth_message, dict) or auth_message.get("type") != "authenticate":
             await websocket.close(code=4401, reason="Authentication required.")
             return
-        user_id = decode_access_token(
-            auth_message.get("token", ""), app.state.secret_key
-        )
+        token = auth_message.get("token", "")
+        user_id = decode_access_token(token, app.state.secret_key)
         user = database.get_user(user_id) if user_id else None
-        if user is None:
+        if user is None or database.is_token_revoked(
+            hashlib.sha256(token.encode("utf-8")).hexdigest()
+        ):
             await websocket.close(code=4401, reason="Invalid access token.")
             return
         if not database.get_membership(server_id, user_id):
@@ -557,6 +831,10 @@ def create_app(
         async with app.state.connections_lock:
             app.state.channel_connections.setdefault(channel_id, set()).add(websocket)
             app.state.user_connections.setdefault(user_id, set()).add(websocket)
+            app.state.websocket_tokens[websocket] = hashlib.sha256(
+                token.encode("utf-8")
+            ).hexdigest()
+            app.state.websocket_channels[websocket] = channel_id
         app.state.metrics.user_connected(user_id, user["username"])
         try:
             await websocket.send_json(
@@ -593,6 +871,8 @@ def create_app(
             async with app.state.connections_lock:
                 app.state.channel_connections.get(channel_id, set()).discard(websocket)
                 app.state.user_connections.get(user_id, set()).discard(websocket)
+                app.state.websocket_tokens.pop(websocket, None)
+                app.state.websocket_channels.pop(websocket, None)
             app.state.metrics.user_disconnected(user_id)
 
     return app

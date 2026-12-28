@@ -151,6 +151,10 @@ input:disabled {
     font-size: 1.25rem;
 }
 
+#manage-server[hidden] {
+    display: none;
+}
+
 .icon-button:hover {
     background: #deebe2;
 }
@@ -257,6 +261,62 @@ input:disabled {
     max-width: 55%;
     color: #98612c;
     text-align: right;
+}
+
+.message-search {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    border-bottom: 1px solid var(--border);
+    padding: 8px 18px;
+    gap: 8px;
+    background: var(--panel-bg);
+}
+
+.message-search input {
+    min-width: 0;
+    min-height: 36px;
+    flex: 1;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 10px;
+    color: var(--text);
+    background: var(--surface-bg);
+}
+
+.message-search button,
+.load-older-button {
+    flex: 0 0 auto;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 11px;
+    color: var(--text);
+    background: var(--soft-bg);
+    font-size: 0.8rem;
+}
+
+.message-search button:hover,
+.load-older-button:hover {
+    background: var(--accent-soft);
+}
+
+.message-search span {
+    max-width: 30%;
+    overflow: hidden;
+    color: var(--muted);
+    font-size: 0.75rem;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.message-search button[hidden],
+.load-older-button[hidden] {
+    display: none;
+}
+
+.load-older-button {
+    align-self: center;
+    margin: 10px auto 0;
 }
 
 .message-list {
@@ -1531,6 +1591,40 @@ body[data-theme="abyss"] .chat-panel {
 .settings-actions button {
     flex: 0 0 auto;
     margin: 0;
+}
+
+.management-list {
+    display: grid;
+    max-height: 180px;
+    overflow-y: auto;
+    gap: 6px;
+}
+
+.management-row {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    justify-content: space-between;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 8px;
+    gap: 8px;
+    color: var(--text);
+    background: var(--surface-bg);
+    font-size: 0.82rem;
+}
+
+.management-row span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.management-row button {
+    flex: 0 0 auto;
+    margin: 0;
+    padding: 6px 9px;
+    font-size: 0.75rem;
 }
 
 .settings-done {

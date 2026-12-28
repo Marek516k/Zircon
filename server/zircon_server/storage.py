@@ -1,5 +1,9 @@
+import os
 import secrets
 import sqlite3
+import tempfile
+import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,6 +15,7 @@ def utc_now() -> str:
 class Database:
     def __init__(self, path: str | Path):
         self.path = Path(path)
+        self._revocation_lock = threading.RLock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.initialize()
 
@@ -80,13 +85,34 @@ class Database:
                 );
                 CREATE TABLE IF NOT EXISTS server_settings (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
-                    message_cooldown_seconds INTEGER NOT NULL DEFAULT 0,
+                    message_cooldown_seconds REAL NOT NULL DEFAULT 0.5,
                     message_word_limit INTEGER NOT NULL DEFAULT 500,
                     max_file_size_mb INTEGER NOT NULL DEFAULT 10
+                );
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY
+                );
+                CREATE TABLE IF NOT EXISTS revoked_tokens (
+                    token_hash TEXT PRIMARY KEY,
+                    expires_at INTEGER NOT NULL
                 );
                 INSERT OR IGNORE INTO server_settings (id) VALUES (1);
                 """
             )
+            cooldown_migration = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 1"
+            ).fetchone()
+            if cooldown_migration is None:
+                connection.execute(
+                    """
+                    UPDATE server_settings
+                    SET message_cooldown_seconds = 0.5
+                    WHERE id = 1 AND message_cooldown_seconds = 0
+                    """
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version) VALUES (1)"
+                )
             user_columns = {
                 row["name"]
                 for row in connection.execute("PRAGMA table_info(users)").fetchall()
@@ -105,6 +131,102 @@ class Database:
                     connection.execute(
                         f"ALTER TABLE users ADD COLUMN {name} {definition}"
                     )
+
+    def backup_to(self, destination: str | Path) -> Path:
+        target_path = Path(destination).expanduser().resolve()
+        if target_path == self.path.resolve():
+            raise ValueError("The backup destination cannot be the live database.")
+        if target_path.exists():
+            raise FileExistsError(f"Backup already exists: {target_path}")
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        file_descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{target_path.name}.", suffix=".tmp", dir=target_path.parent
+        )
+        os.close(file_descriptor)
+        temporary_path = Path(temporary_name)
+        try:
+            source = sqlite3.connect(self.path, timeout=10)
+            try:
+                target = sqlite3.connect(temporary_path, timeout=10)
+                try:
+                    source.backup(target)
+                    result = target.execute("PRAGMA integrity_check").fetchone()[0]
+                    if result != "ok":
+                        raise sqlite3.DatabaseError(
+                            f"Backup integrity check failed: {result}"
+                        )
+                finally:
+                    target.close()
+            finally:
+                source.close()
+            os.replace(temporary_path, target_path)
+        finally:
+            try:
+                temporary_path.unlink()
+            except FileNotFoundError:
+                pass
+        return target_path
+
+    def restore_from(self, source_path: str | Path) -> None:
+        backup_path = Path(source_path).expanduser().resolve()
+        if backup_path == self.path.resolve():
+            raise ValueError("The restore source cannot be the live database.")
+        if not backup_path.is_file():
+            raise FileNotFoundError(f"Backup file does not exist: {backup_path}")
+
+        source = sqlite3.connect(backup_path, timeout=10)
+        try:
+            integrity = source.execute("PRAGMA integrity_check").fetchone()
+            if integrity is None or integrity[0] != "ok":
+                raise ValueError("The backup failed SQLite's integrity check.")
+            tables = {
+                row[0]
+                for row in source.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+            required_tables = {
+                "users",
+                "chat_servers",
+                "memberships",
+                "channels",
+                "messages",
+            }
+            if not required_tables.issubset(tables):
+                raise ValueError("The file is not a Zircon database backup.")
+            with self._revocation_lock:
+                with self.connect() as connection:
+                    revocations = connection.execute(
+                        "SELECT token_hash, expires_at FROM revoked_tokens"
+                    ).fetchall()
+                target = sqlite3.connect(self.path, timeout=10)
+                try:
+                    source.backup(target)
+                    target.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS revoked_tokens (
+                            token_hash TEXT PRIMARY KEY,
+                            expires_at INTEGER NOT NULL
+                        )
+                        """
+                    )
+                    target.executemany(
+                        """
+                        INSERT OR REPLACE INTO revoked_tokens
+                            (token_hash, expires_at)
+                        VALUES (?, ?)
+                        """,
+                        [
+                            (row["token_hash"], row["expires_at"])
+                            for row in revocations
+                        ],
+                    )
+                    target.commit()
+                finally:
+                    target.close()
+                self.initialize()
+        finally:
+            source.close()
 
     def _reindex_servers(self, connection: sqlite3.Connection) -> None:
         server_ids = [
@@ -234,6 +356,107 @@ class Database:
             ).fetchone()
         return membership is not None
 
+    def get_server_members(self, server_id: int) -> list[dict]:
+        with self.connect() as connection:
+            members = connection.execute(
+                """
+                SELECT users.id, users.username, users.nickname
+                FROM memberships
+                JOIN users ON users.id = memberships.user_id
+                WHERE memberships.server_id = ?
+                ORDER BY users.username COLLATE NOCASE
+                """,
+                (server_id,),
+            ).fetchall()
+        return [dict(member) for member in members]
+
+    def get_server_invite_code(self, server_id: int) -> str | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT invite_code FROM chat_servers WHERE id = ?", (server_id,)
+            ).fetchone()
+        return row["invite_code"] if row else None
+
+    def regenerate_server_invite_code(self, server_id: int) -> str | None:
+        invite_code = secrets.token_urlsafe(24)
+        with self.connect() as connection:
+            cursor = connection.execute(
+                "UPDATE chat_servers SET invite_code = ? WHERE id = ?",
+                (invite_code, server_id),
+            )
+        return invite_code if cursor.rowcount else None
+
+    def remove_server_member(
+        self, server_id: int, actor_id: int, member_id: int
+    ) -> bool:
+        with self.connect() as connection:
+            server = connection.execute(
+                "SELECT owner_id FROM chat_servers WHERE id = ?", (server_id,)
+            ).fetchone()
+            if server is None:
+                raise ValueError("Chat server not found.")
+            if server["owner_id"] != actor_id:
+                raise PermissionError("Only the server owner can remove members.")
+            if member_id == server["owner_id"]:
+                raise ValueError("The server owner cannot be removed.")
+            cursor = connection.execute(
+                "DELETE FROM memberships WHERE server_id = ? AND user_id = ?",
+                (server_id, member_id),
+            )
+        return cursor.rowcount > 0
+
+    def transfer_server_ownership(
+        self, server_id: int, actor_id: int, new_owner_id: int
+    ) -> bool:
+        with self.connect() as connection:
+            server = connection.execute(
+                "SELECT owner_id FROM chat_servers WHERE id = ?", (server_id,)
+            ).fetchone()
+            if server is None:
+                raise ValueError("Chat server not found.")
+            if server["owner_id"] != actor_id:
+                raise PermissionError("Only the server owner can transfer ownership.")
+            if new_owner_id == actor_id:
+                raise ValueError("You already own this chat server.")
+            membership = connection.execute(
+                "SELECT 1 FROM memberships WHERE server_id = ? AND user_id = ?",
+                (server_id, new_owner_id),
+            ).fetchone()
+            if membership is None:
+                raise ValueError("The new owner must be a server member.")
+            connection.execute(
+                "UPDATE chat_servers SET owner_id = ? WHERE id = ?",
+                (new_owner_id, server_id),
+            )
+        return True
+
+    def revoke_token(self, token_hash: str, expires_at: int) -> None:
+        with self._revocation_lock:
+            with self.connect() as connection:
+                connection.execute(
+                    "DELETE FROM revoked_tokens WHERE expires_at <= ?",
+                    (int(time.time()),),
+                )
+                connection.execute(
+                    """
+                    INSERT OR REPLACE INTO revoked_tokens (token_hash, expires_at)
+                    VALUES (?, ?)
+                    """,
+                    (token_hash, expires_at),
+                )
+
+    def is_token_revoked(self, token_hash: str) -> bool:
+        with self._revocation_lock:
+            with self.connect() as connection:
+                row = connection.execute(
+                    """
+                    SELECT 1 FROM revoked_tokens
+                    WHERE token_hash = ? AND expires_at > ?
+                    """,
+                    (token_hash, int(time.time())),
+                ).fetchone()
+        return row is not None
+
     def create_chat_server(self, name: str, owner_id: int) -> dict:
         invite_code = secrets.token_urlsafe(24)
         created_at = utc_now()
@@ -288,8 +511,40 @@ class Database:
                 self._reindex_channels(connection)
         return cursor.rowcount > 0
 
-    def delete_channel(self, server_id: int, channel_id: int) -> bool:
+    def create_channel(self, server_id: int, actor_id: int, name: str) -> dict:
         with self.connect() as connection:
+            server = connection.execute(
+                "SELECT owner_id FROM chat_servers WHERE id = ?", (server_id,)
+            ).fetchone()
+            if server is None:
+                raise ValueError("Chat server not found.")
+            if server["owner_id"] != actor_id:
+                raise PermissionError("Only the server owner can create channels.")
+            cursor = connection.execute(
+                """
+                INSERT INTO channels (server_id, name, created_at)
+                VALUES (?, ?, ?)
+                """,
+                (server_id, name, utc_now()),
+            )
+            row = connection.execute(
+                "SELECT id, server_id, name, created_at FROM channels WHERE id = ?",
+                (cursor.lastrowid,),
+            ).fetchone()
+        return dict(row)
+
+    def delete_channel(
+        self, server_id: int, channel_id: int, actor_id: int | None = None
+    ) -> bool:
+        with self.connect() as connection:
+            if actor_id is not None:
+                server = connection.execute(
+                    "SELECT owner_id FROM chat_servers WHERE id = ?", (server_id,)
+                ).fetchone()
+                if server is None:
+                    raise ValueError("Chat server not found.")
+                if server["owner_id"] != actor_id:
+                    raise PermissionError("Only the server owner can delete channels.")
             cursor = connection.execute(
                 "DELETE FROM channels WHERE id = ? AND server_id = ?",
                 (channel_id, server_id),
@@ -308,7 +563,7 @@ class Database:
             ).fetchone()
         return dict(row)
 
-    def update_setting(self, name: str, value: int) -> None:
+    def update_setting(self, name: str, value: int | float) -> None:
         columns = {
             "message_cooldown_seconds",
             "message_word_limit",

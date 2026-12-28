@@ -48,12 +48,12 @@ Change host-wide message settings from the operations console:
 
 ```text
 settings
-settings set cooldown 5
+settings set cooldown 0.5
 settings set word-limit 120
 settings set file-size 25
 ```
 
-`cooldown` is the minimum number of seconds between messages from one member in a chat server (0-3600; default 0). `word-limit` is the maximum whitespace-separated words per message (1-4000; default 500). `file-size` is the maximum attachment size in MB (1-100; default 10). Settings are persisted in the server database and apply to all chat spaces hosted by that Zircon instance. The chat composer warns when a message exceeds the configured word limit and prevents it from being sent. Consecutive messages from the same author within one minute are grouped together to reduce visual clutter.
+`cooldown` is the minimum number of seconds between messages from one member in a chat server (0-3600; default 0.5; set to 0 to disable). Fractional seconds are supported. `word-limit` is the maximum whitespace-separated words per message (1-4000; default 500). `file-size` is the maximum attachment size in MB (1-100; default 10). Settings are persisted in the server database and apply to all chat spaces hosted by that Zircon instance. The chat composer warns when a message exceeds the configured word limit and prevents it from being sent. Consecutive messages from the same author within one minute are grouped together to reduce visual clutter.
 
 ## Server logs
 
@@ -68,3 +68,32 @@ Retention can be set from 1 to 3650 days. Expired log files are removed automati
 ## Personal profile settings
 
 Open the gear beside your account name to set a nickname, upload a small profile picture, choose the light, dark, or Abyss Blue theme, and enable `@tag` highlighting. Optional desktop notifications alert you when someone mentions your username or nickname in the open channel; the app asks for notification permission when you enable them.
+
+## Sign-in and server ownership
+
+Login and registration requests are limited to 10 per client IP in a rolling minute. The limiter is in memory, so it resets when the server restarts and is local to each server process.
+
+Signing out invalidates that access token on the server and closes WebSocket connections using it. Other sessions for the same account remain signed in.
+
+The server owner can open the gear in the channel sidebar to view and regenerate the invite code, remove members, transfer ownership to another member, and delete channels. Only the owner can create channels. Regenerating an invite code immediately invalidates the previous code.
+
+## Message history
+
+The chat loads recent messages first. Use **Load older messages** to page backward, or search within the selected channel from the search field. Search terms are literal text; results are limited to the newest 50 matches.
+
+## Database backups
+
+Run `backup` in the operations console to create a consistent SQLite backup under a `backups` folder beside the database. You can also specify a destination:
+
+```text
+backup "C:\backups\zircon.sqlite3"
+restore "C:\backups\zircon.sqlite3"
+```
+
+Restore asks for confirmation because it replaces the live database; add `--yes` to skip the prompt. Zircon checks the backup before restoring and refreshes connected clients afterward. Store backups securely, and keep `ZIRCON_SECRET_KEY` separately and stable; it is not included in the database backup.
+
+## Health check
+
+`/health` checks that the database can be opened and queried. It returns HTTP 503 when the database is unavailable.
+
+The Neutralino window inspector is disabled in the default app configuration; enable it only for development builds.

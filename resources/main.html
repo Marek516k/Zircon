@@ -5,7 +5,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Zircon</title>
-    <link rel="stylesheet" href="main.css?v=8">
+    <link rel="stylesheet" href="main.css?v=11">
 </head>
 
 <body>
@@ -19,6 +19,7 @@
         <aside class="channel-sidebar" aria-label="Channels">
             <header class="sidebar-header">
                 <h1 id="server-name">Your servers</h1>
+                <button class="icon-button" id="manage-server" type="button" aria-label="Manage server" title="Manage server" hidden>⚙</button>
                 <button class="icon-button" id="open-channel-dialog" type="button" aria-label="Create a channel" title="Create a channel" disabled>+</button>
             </header>
             <div class="channel-list" id="channel-list"></div>
@@ -38,6 +39,14 @@
                 </div>
                 <p class="chat-notice" id="chat-notice" role="status" aria-live="polite"></p>
             </header>
+            <form class="message-search" id="message-search-form">
+                <label class="visually-hidden" for="message-search-input">Search this channel</label>
+                <input id="message-search-input" type="search" maxlength="80" placeholder="Search this channel" disabled>
+                <button type="submit" disabled>Search</button>
+                <button type="button" id="clear-message-search" hidden>Clear</button>
+                <span id="message-search-status" role="status" aria-live="polite"></span>
+            </form>
+            <button class="load-older-button" id="load-older-messages" type="button" hidden>Load older messages</button>
             <div class="message-list" id="message-list" aria-live="polite">
                 <p class="empty-state">Choose a server and channel to get started.</p>
             </div>
@@ -81,6 +90,32 @@
             <button type="submit">Create channel</button>
             <p class="dialog-message" id="create-channel-message" role="status"></p>
         </form>
+        <button class="dialog-close" type="button" data-close-dialog>Done</button>
+    </dialog>
+
+    <dialog id="server-management-dialog" class="app-dialog">
+        <section class="dialog-form">
+            <h2>Manage server</h2>
+            <div class="settings-field">
+                <label for="server-invite-code">Invite code</label>
+                <input id="server-invite-code" type="text" readonly>
+                <button class="secondary-button" id="regenerate-invite" type="button">Regenerate invite</button>
+                <p class="dialog-message" id="invite-message" role="status"></p>
+            </div>
+        </section>
+        <section class="dialog-form">
+            <h2>Members</h2>
+            <div id="server-members" class="management-list"></div>
+            <label for="transfer-owner">Transfer ownership</label>
+            <select id="transfer-owner"></select>
+            <button id="transfer-ownership" type="button">Transfer ownership</button>
+            <p class="dialog-message" id="member-message" role="status"></p>
+        </section>
+        <section class="dialog-form">
+            <h2>Channels</h2>
+            <div id="server-channels" class="management-list"></div>
+            <p class="dialog-message" id="channel-management-message" role="status"></p>
+        </section>
         <button class="dialog-close" type="button" data-close-dialog>Done</button>
     </dialog>
 
@@ -214,7 +249,7 @@
 
     <script src="js/neutralino.js"></script>
     <script src="js/server_url.js?v=1"></script>
-    <script src="js/main.js?v=7"></script>
+    <script src="js/main.js?v=10"></script>
 
 </body>
 
