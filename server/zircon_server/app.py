@@ -36,7 +36,7 @@ from starlette.websockets import WebSocketDisconnect
 from .security import (
     TOKEN_LIFETIME_SECONDS,
     create_access_token,
-    decode_access_token,
+    decode_access_token_claims,
     hash_password,
     verify_password,
 )
@@ -61,13 +61,39 @@ class JoinServerInput(BaseModel):
 class ChannelInput(BaseModel):
     name: str = Field(min_length=1, max_length=16)
 
+class ChannelPermissionsInput(BaseModel):
+    read_only: bool
+
 class OwnershipTransferInput(BaseModel):
     user_id: int = Field(gt=0)
+
+class MessageEditInput(BaseModel):
+    content: str = Field(min_length=1, max_length=4000)
+
+class MessageReactionInput(BaseModel):
+    emoji: str = Field(min_length=1, max_length=16)
+
+class MemberRoleInput(BaseModel):
+    role: Literal["member", "moderator"]
+
+class PasswordChangeInput(BaseModel):
+    current_password: str = Field(min_length=6, max_length=32)
+    new_password: str = Field(min_length=6, max_length=32)
+
+class AccountDeleteInput(BaseModel):
+    password: str = Field(min_length=6, max_length=32)
+
+class DirectConversationInput(BaseModel):
+    username: str = Field(min_length=3, max_length=32)
+
+class DirectMessageInput(BaseModel):
+    content: str = Field(min_length=1, max_length=4000)
 
 class UserProfileInput(BaseModel):
     nickname: str | None = Field(default=None, max_length=24)
     avatar_data: str | None = Field(default=None, max_length=350_000)
     theme: Literal["light", "dark", "abyss"] | None = None
+    font_color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
     accent_color: Literal[
         "green", "blue", "violet", "rose", "amber", "cyan", "coral", "lime"
     ] | None = None
@@ -107,9 +133,11 @@ def create_app(
     app.state.log_manager = log_manager
     app.state.secret_key = resolved_secret
     app.state.channel_connections = {}
+    app.state.direct_connections = {}
     app.state.user_connections = {}
     app.state.websocket_tokens = {}
     app.state.websocket_channels = {}
+    app.state.websocket_direct_conversations = {}
     app.state.connections_lock = asyncio.Lock()
     app.state.auth_requests = {}
     app.state.auth_requests_lock = threading.Lock()
@@ -146,9 +174,10 @@ def create_app(
                 detail="Invalid or expired access token.",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        user_id = decode_access_token(token, request.app.state.secret_key)
+        claims = decode_access_token_claims(token, request.app.state.secret_key)
+        user_id = claims[0] if claims else None
         user = request.app.state.database.get_user(user_id) if user_id else None
-        if user is None:
+        if user is None or claims is None or user["auth_version"] != claims[1]:
             raise HTTPException(
                 status_code=401,
                 detail="Invalid or expired access token.",
@@ -172,6 +201,75 @@ def create_app(
             raise HTTPException(
                 status_code=403, detail="Only the server owner can manage this server."
             )
+
+    def require_moderator(server_id: int, user_id: int) -> None:
+        role = database.get_server_role(server_id, user_id)
+        if role is None:
+            raise HTTPException(status_code=404, detail="Chat server not found.")
+        if role not in {"owner", "moderator"}:
+            raise HTTPException(
+                status_code=403,
+                detail="Only the server owner or a moderator can do that.",
+            )
+
+    def require_channel_send(
+        server_id: int, channel_id: int, user_id: int
+    ) -> None:
+        require_membership(server_id, user_id)
+        with database.connect() as connection:
+            channel = connection.execute(
+                """
+                SELECT channels.read_only, chat_servers.owner_id
+                FROM channels
+                JOIN chat_servers ON chat_servers.id = channels.server_id
+                WHERE channels.id = ? AND channels.server_id = ?
+                """,
+                (channel_id, server_id),
+            ).fetchone()
+        if channel is None:
+            raise HTTPException(status_code=404, detail="Channel not found.")
+        if channel["read_only"]:
+            role = database.get_server_role(server_id, user_id)
+            if role not in {"owner", "moderator"}:
+                raise HTTPException(
+                    status_code=403, detail="This channel is read-only."
+                )
+
+    def get_channel_message(
+        server_id: int, channel_id: int, message_id: int, user_id: int
+    ) -> dict:
+        require_membership(server_id, user_id)
+        message = database.get_message(message_id, user_id)
+        if message is None or message["channel_id"] != channel_id:
+            raise HTTPException(status_code=404, detail="Message not found.")
+        with database.connect() as connection:
+            channel = connection.execute(
+                "SELECT 1 FROM channels WHERE id = ? AND server_id = ?",
+                (channel_id, server_id),
+            ).fetchone()
+        if channel is None:
+            raise HTTPException(status_code=404, detail="Channel not found.")
+        return message
+
+    async def delete_account_and_close_connections(user_id: int) -> bool:
+        async with app.state.connections_lock:
+            connected_clients = {
+                websocket
+                for user_connections in app.state.user_connections.values()
+                for websocket in user_connections
+            }
+        if not database.delete_user(user_id):
+            return False
+        for websocket in connected_clients:
+            try:
+                await websocket.send_json({"type": "server_state_changed"})
+                await websocket.close(
+                    code=4404,
+                    reason="Server data changed.",
+                )
+            except (WebSocketDisconnect, RuntimeError):
+                pass
+        return True
 
     def enforce_auth_rate_limit(request: Request) -> None:
         client = request.client
@@ -213,6 +311,7 @@ def create_app(
         server_id: int,
         channel_id: int,
         limit: int,
+        user_id: int,
         before_id: int | None = None,
         search_query: str | None = None,
     ) -> list[dict]:
@@ -237,19 +336,53 @@ def create_app(
                        users.username AS author_username,
                        users.nickname AS author_nickname,
                        users.avatar_data AS author_avatar_data, messages.content,
-                       messages.created_at, attachments.file_name,
-                       attachments.file_size
+                       messages.created_at, messages.edited_at,
+                       messages.reply_to_id, messages.pinned_at, messages.pinned_by,
+                       attachments.file_name, attachments.file_size,
+                       reply.content AS reply_content,
+                       reply_user.username AS reply_author_username
                 FROM messages
                 JOIN channels ON channels.id = messages.channel_id
                 JOIN users ON users.id = messages.author_id
                 LEFT JOIN attachments ON attachments.message_id = messages.id
+                LEFT JOIN messages AS reply ON reply.id = messages.reply_to_id
+                LEFT JOIN users AS reply_user ON reply_user.id = reply.author_id
                 WHERE {" AND ".join(conditions)}
                 ORDER BY messages.id DESC
                 LIMIT ?
                 """,
                 parameters,
             ).fetchall()
-        return [dict(message) for message in reversed(messages)]
+        results = [dict(message) for message in reversed(messages)]
+        if results:
+            message_ids = [message["id"] for message in results]
+            placeholders = ",".join("?" for _ in message_ids)
+            with database.connect() as connection:
+                reactions = connection.execute(
+                    f"""
+                    SELECT message_id, emoji, COUNT(*) AS count,
+                           MAX(CASE WHEN user_id = ? THEN 1 ELSE 0 END) AS reacted
+                    FROM message_reactions
+                    WHERE message_id IN ({placeholders})
+                    GROUP BY message_id, emoji
+                    ORDER BY emoji
+                    """,
+                    [user_id, *message_ids],
+                ).fetchall()
+            grouped = {}
+            for reaction in reactions:
+                grouped.setdefault(reaction["message_id"], []).append(
+                    {
+                        "emoji": reaction["emoji"],
+                        "count": reaction["count"],
+                        "reacted": bool(reaction["reacted"]),
+                    }
+                )
+            for message in results:
+                message["reactions"] = grouped.get(message["id"], [])
+        else:
+            return results
+        return results
 
     def message_policy_error(
         author_id: int, server_id: int, content: str
@@ -327,7 +460,10 @@ def create_app(
         enforce_auth_rate_limit(request)
         with database.connect() as connection:
             user = connection.execute(
-                "SELECT id, username, password_hash FROM users WHERE username = ?",
+                """
+                SELECT id, username, password_hash, auth_version
+                FROM users WHERE username = ?
+                """,
                 (credentials.username.strip(),),
             ).fetchone()
         if user is None or not verify_password(
@@ -335,10 +471,42 @@ def create_app(
         ):
             raise HTTPException(status_code=401, detail="Invalid username or password.")
         return {
-            "access_token": create_access_token(user["id"], resolved_secret),
+            "access_token": create_access_token(
+                user["id"], resolved_secret, user["auth_version"]
+            ),
             "token_type": "bearer",
             "user": _public_user(user),
         }
+
+    @app.patch("/api/me/password", status_code=204)
+    def change_password(
+        payload: PasswordChangeInput,
+        user: dict = Depends(current_user),
+    ) -> Response:
+        account = database.get_user(user["id"])
+        if account is None or not verify_password(
+            payload.current_password, account["password_hash"]
+        ):
+            raise HTTPException(status_code=401, detail="Current password is incorrect.")
+        if not database.update_password(
+            user["id"], hash_password(payload.new_password)
+        ):
+            raise HTTPException(status_code=404, detail="Account not found.")
+        return Response(status_code=204)
+
+    @app.delete("/api/me", status_code=204)
+    async def delete_own_account(
+        payload: AccountDeleteInput,
+        user: dict = Depends(current_user),
+    ) -> Response:
+        account = database.get_user(user["id"])
+        if account is None or not verify_password(
+            payload.password, account["password_hash"]
+        ):
+            raise HTTPException(status_code=401, detail="Password is incorrect.")
+        if not await delete_account_and_close_connections(user["id"]):
+            raise HTTPException(status_code=404, detail="Account not found.")
+        return Response(status_code=204)
 
     @app.post("/api/auth/logout", status_code=204)
     async def logout(request: Request, user: dict = Depends(current_user)) -> Response:
@@ -459,27 +627,38 @@ def create_app(
             ).fetchone()
             if server is None:
                 raise HTTPException(status_code=404, detail="Invalid invite code.")
-            connection.execute(
+            banned = connection.execute(
+                "SELECT 1 FROM server_bans WHERE server_id = ? AND user_id = ?",
+                (server["id"], user["id"]),
+            ).fetchone()
+            if banned is not None:
+                raise HTTPException(
+                    status_code=403, detail="You are banned from this chat server."
+                )
+            membership = connection.execute(
                 """
                 INSERT OR IGNORE INTO memberships (server_id, user_id, joined_at)
                 VALUES (?, ?, ?)
                 """,
                 (server["id"], user["id"], utc_now()),
             )
+        if membership.rowcount:
+            for channel_id in channel_ids_for_server(server["id"]):
+                database.mark_channel_read(user["id"], channel_id)
         return _server_dict(server)
 
     @app.get("/api/servers/{server_id}/members")
     def list_server_members(
         server_id: int, user: dict = Depends(current_user)
     ) -> list[dict]:
-        require_owner(server_id, user["id"])
+        require_moderator(server_id, user["id"])
         return database.get_server_members(server_id)
 
     @app.delete("/api/servers/{server_id}/members/{member_id}", status_code=204)
     async def remove_server_member(
         server_id: int, member_id: int, user: dict = Depends(current_user)
     ) -> Response:
-        require_owner(server_id, user["id"])
+        require_moderator(server_id, user["id"])
         channel_ids = channel_ids_for_server(server_id)
         try:
             removed = database.remove_server_member(
@@ -505,6 +684,112 @@ def create_app(
                 )
                 await websocket.close(
                     code=4403, reason="You are no longer a member of this server."
+                )
+            except (WebSocketDisconnect, RuntimeError):
+                pass
+        return Response(status_code=204)
+
+    @app.put("/api/servers/{server_id}/members/{member_id}/role")
+    async def set_member_role(
+        server_id: int,
+        member_id: int,
+        payload: MemberRoleInput,
+        user: dict = Depends(current_user),
+    ) -> dict:
+        require_owner(server_id, user["id"])
+        if not database.set_member_role(server_id, member_id, payload.role):
+            raise HTTPException(status_code=404, detail="Server member not found.")
+        await broadcast_server_event(
+            channel_ids_for_server(server_id), {"type": "server_updated"}
+        )
+        return {"user_id": member_id, "role": payload.role}
+
+    @app.post("/api/servers/{server_id}/members/{member_id}/ban", status_code=204)
+    async def ban_server_member(
+        server_id: int,
+        member_id: int,
+        user: dict = Depends(current_user),
+    ) -> Response:
+        require_moderator(server_id, user["id"])
+        channel_ids = channel_ids_for_server(server_id)
+        try:
+            database.ban_server_member(server_id, member_id, user["id"])
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except PermissionError as error:
+            raise HTTPException(status_code=403, detail=str(error)) from error
+        async with app.state.connections_lock:
+            connections = tuple(
+                websocket
+                for websocket in app.state.user_connections.get(member_id, ())
+                if app.state.websocket_channels.get(websocket) in channel_ids
+            )
+        for websocket in connections:
+            try:
+                await websocket.send_json(
+                    {"type": "membership_removed", "server_id": server_id}
+                )
+                await websocket.close(
+                    code=4403, reason="You are banned from this server."
+                )
+            except (WebSocketDisconnect, RuntimeError):
+                pass
+        return Response(status_code=204)
+
+    @app.get("/api/servers/{server_id}/bans")
+    def list_server_bans(
+        server_id: int, user: dict = Depends(current_user)
+    ) -> list[dict]:
+        require_moderator(server_id, user["id"])
+        with database.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT users.id, users.username, server_bans.banned_at
+                FROM server_bans
+                JOIN users ON users.id = server_bans.user_id
+                WHERE server_bans.server_id = ?
+                ORDER BY users.username COLLATE NOCASE
+                """,
+                (server_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    @app.delete("/api/servers/{server_id}/bans/{member_id}", status_code=204)
+    def unban_server_member(
+        server_id: int,
+        member_id: int,
+        user: dict = Depends(current_user),
+    ) -> Response:
+        require_moderator(server_id, user["id"])
+        if not database.unban_server_member(server_id, member_id):
+            raise HTTPException(status_code=404, detail="Server ban not found.")
+        return Response(status_code=204)
+
+    @app.delete("/api/servers/{server_id}/leave", status_code=204)
+    async def leave_server(
+        server_id: int, user: dict = Depends(current_user)
+    ) -> Response:
+        require_membership(server_id, user["id"])
+        channel_ids = channel_ids_for_server(server_id)
+        try:
+            left = database.leave_server(server_id, user["id"])
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        if not left:
+            raise HTTPException(status_code=404, detail="Server membership not found.")
+        async with app.state.connections_lock:
+            connections = tuple(
+                websocket
+                for websocket in app.state.user_connections.get(user["id"], ())
+                if app.state.websocket_channels.get(websocket) in channel_ids
+            )
+        for websocket in connections:
+            try:
+                await websocket.send_json(
+                    {"type": "membership_removed", "server_id": server_id}
+                )
+                await websocket.close(
+                    code=4403, reason="You left this chat server."
                 )
             except (WebSocketDisconnect, RuntimeError):
                 pass
@@ -566,12 +851,38 @@ def create_app(
         with database.connect() as connection:
             channels = connection.execute(
                 """
-                SELECT id, server_id, name, created_at
+                SELECT id, server_id, name, created_at, read_only
                 FROM channels WHERE server_id = ? ORDER BY id
                 """,
                 (server_id,),
             ).fetchall()
         return [dict(channel) for channel in channels]
+
+    @app.put(
+        "/api/servers/{server_id}/channels/{channel_id}/permissions"
+    )
+    async def update_channel_permissions(
+        server_id: int,
+        channel_id: int,
+        payload: ChannelPermissionsInput,
+        user: dict = Depends(current_user),
+    ) -> dict:
+        require_owner(server_id, user["id"])
+        if not database.set_channel_read_only(
+            server_id, channel_id, payload.read_only
+        ):
+            raise HTTPException(status_code=404, detail="Channel not found.")
+        await close_channel_connections([channel_id])
+        return {"channel_id": channel_id, "read_only": payload.read_only}
+
+    @app.get("/api/servers/{server_id}/role")
+    def get_server_role(
+        server_id: int, user: dict = Depends(current_user)
+    ) -> dict:
+        role = database.get_server_role(server_id, user["id"])
+        if role is None:
+            raise HTTPException(status_code=404, detail="Chat server not found.")
+        return {"role": role}
 
     @app.post("/api/servers/{server_id}/channels", status_code=201)
     def create_channel(
@@ -624,7 +935,7 @@ def create_app(
     ) -> list[dict]:
         require_membership(server_id, user["id"])
         return fetch_channel_messages(
-            server_id, channel_id, limit, before_id=before_id
+            server_id, channel_id, limit, user["id"], before_id=before_id
         )
 
     @app.get(
@@ -644,8 +955,328 @@ def create_app(
                 status_code=422, detail="Enter a search term."
             )
         return fetch_channel_messages(
-            server_id, channel_id, limit, search_query=query
+            server_id, channel_id, limit, user["id"], search_query=query
         )
+
+    @app.post(
+        "/api/servers/{server_id}/channels/{channel_id}/read", status_code=204
+    )
+    def mark_channel_read(
+        server_id: int,
+        channel_id: int,
+        user: dict = Depends(current_user),
+    ) -> Response:
+        require_membership(server_id, user["id"])
+        with database.connect() as connection:
+            channel = connection.execute(
+                "SELECT 1 FROM channels WHERE id = ? AND server_id = ?",
+                (channel_id, server_id),
+            ).fetchone()
+        if channel is None:
+            raise HTTPException(status_code=404, detail="Channel not found.")
+        database.mark_channel_read(user["id"], channel_id)
+        return Response(status_code=204)
+
+    @app.get("/api/unread")
+    def get_unread(user: dict = Depends(current_user)) -> dict:
+        return {
+            "channels": database.get_channel_unread_counts(user["id"]),
+            "direct_messages": {
+                conversation["id"]: conversation["unread"]
+                for conversation in database.get_direct_conversations(user["id"])
+            },
+        }
+
+    @app.get("/api/activity")
+    def get_unread_activity(user: dict = Depends(current_user)) -> list[dict]:
+        with database.connect() as connection:
+            channel_messages = connection.execute(
+                """
+                SELECT messages.id, 'channel' AS kind, messages.author_id,
+                       users.username AS author_username,
+                       users.nickname AS author_nickname, messages.content,
+                       messages.created_at, messages.channel_id,
+                       channels.server_id
+                FROM memberships
+                JOIN channels ON channels.server_id = memberships.server_id
+                JOIN messages ON messages.channel_id = channels.id
+                JOIN users ON users.id = messages.author_id
+                LEFT JOIN channel_reads
+                    ON channel_reads.user_id = memberships.user_id
+                   AND channel_reads.channel_id = channels.id
+                WHERE memberships.user_id = ?
+                  AND messages.author_id != memberships.user_id
+                  AND messages.id > COALESCE(channel_reads.last_read_message_id, 0)
+                ORDER BY messages.id DESC
+                LIMIT 50
+                """,
+                (user["id"],),
+            ).fetchall()
+            direct_messages = connection.execute(
+                """
+                SELECT direct_messages.id, 'direct' AS kind,
+                       direct_messages.author_id,
+                       users.username AS author_username,
+                       users.nickname AS author_nickname,
+                       direct_messages.content, direct_messages.created_at,
+                       direct_messages.conversation_id
+                FROM direct_conversations
+                JOIN direct_messages
+                    ON direct_messages.conversation_id = direct_conversations.id
+                JOIN users ON users.id = direct_messages.author_id
+                LEFT JOIN direct_message_reads
+                    ON direct_message_reads.user_id = ?
+                   AND direct_message_reads.conversation_id =
+                       direct_conversations.id
+                WHERE (direct_conversations.user_low_id = ?
+                       OR direct_conversations.user_high_id = ?)
+                  AND direct_messages.author_id != ?
+                  AND direct_messages.id >
+                      COALESCE(direct_message_reads.last_read_message_id, 0)
+                ORDER BY direct_messages.id DESC
+                LIMIT 50
+                """,
+                (user["id"], user["id"], user["id"], user["id"]),
+            ).fetchall()
+        messages = [dict(message) for message in channel_messages]
+        messages.extend(dict(message) for message in direct_messages)
+        messages.sort(key=lambda message: message["created_at"], reverse=True)
+        return messages[:50]
+
+    @app.get("/api/dms")
+    def list_direct_conversations(
+        user: dict = Depends(current_user),
+    ) -> list[dict]:
+        return database.get_direct_conversations(user["id"])
+
+    @app.post("/api/dms", status_code=201)
+    def create_direct_conversation(
+        payload: DirectConversationInput,
+        user: dict = Depends(current_user),
+    ) -> dict:
+        with database.connect() as connection:
+            other = connection.execute(
+                "SELECT id FROM users WHERE username = ?",
+                (payload.username.strip(),),
+            ).fetchone()
+        if other is None:
+            raise HTTPException(status_code=404, detail="Account not found.")
+        conversation = database.create_direct_conversation(user["id"], other["id"])
+        if conversation is None:
+            raise HTTPException(
+                status_code=422,
+                detail="Choose a different account for a direct message.",
+            )
+        return conversation
+
+    @app.get("/api/dms/{conversation_id}/messages")
+    def list_direct_messages(
+        conversation_id: int,
+        limit: int = Query(default=50, ge=1, le=100),
+        before_id: int | None = Query(default=None, gt=0),
+        user: dict = Depends(current_user),
+    ) -> list[dict]:
+        members = database.get_direct_conversation_members(conversation_id)
+        if members is None or user["id"] not in members:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+        return database.get_direct_messages(conversation_id, limit, before_id)
+
+    @app.post("/api/dms/{conversation_id}/read", status_code=204)
+    def mark_direct_messages_read(
+        conversation_id: int,
+        user: dict = Depends(current_user),
+    ) -> Response:
+        members = database.get_direct_conversation_members(conversation_id)
+        if members is None or user["id"] not in members:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+        database.mark_direct_messages_read(user["id"], conversation_id)
+        return Response(status_code=204)
+
+    @app.post("/api/dms/{conversation_id}/messages", status_code=201)
+    async def send_direct_message(
+        conversation_id: int,
+        payload: DirectMessageInput,
+        user: dict = Depends(current_user),
+    ) -> dict:
+        members = database.get_direct_conversation_members(conversation_id)
+        if members is None or user["id"] not in members:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+        content = payload.content.strip()
+        if not content:
+            raise HTTPException(status_code=422, detail="Message cannot be empty.")
+        if len(content.split()) > database.get_settings()["message_word_limit"]:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "Messages cannot exceed "
+                    f"{database.get_settings()['message_word_limit']} words."
+                ),
+            )
+        message = database.create_direct_message(
+            conversation_id, user["id"], content
+        )
+        await broadcast_direct_message(conversation_id, message)
+        return message
+
+    @app.get(
+        "/api/servers/{server_id}/channels/{channel_id}/messages/{message_id}"
+    )
+    def get_message(
+        server_id: int,
+        channel_id: int,
+        message_id: int,
+        user: dict = Depends(current_user),
+    ) -> dict:
+        return get_channel_message(
+            server_id, channel_id, message_id, user["id"]
+        )
+
+    @app.patch(
+        "/api/servers/{server_id}/channels/{channel_id}/messages/{message_id}"
+    )
+    async def edit_message(
+        server_id: int,
+        channel_id: int,
+        message_id: int,
+        payload: MessageEditInput,
+        user: dict = Depends(current_user),
+    ) -> dict:
+        message = get_channel_message(server_id, channel_id, message_id, user["id"])
+        if message["author_id"] != user["id"]:
+            require_moderator(server_id, user["id"])
+        content = payload.content.strip()
+        if not content:
+            raise HTTPException(status_code=422, detail="Message cannot be empty.")
+        word_limit = database.get_settings()["message_word_limit"]
+        if len(content.split()) > word_limit:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Messages cannot exceed {word_limit} words.",
+            )
+        updated = database.edit_message(message_id, message["author_id"], content)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Message not found.")
+        await broadcast(channel_id, {"type": "message_updated", "message_id": message_id})
+        return database.get_message(message_id, user["id"])
+
+    @app.delete(
+        "/api/servers/{server_id}/channels/{channel_id}/messages/{message_id}",
+        status_code=204,
+    )
+    async def delete_message(
+        server_id: int,
+        channel_id: int,
+        message_id: int,
+        user: dict = Depends(current_user),
+    ) -> Response:
+        message = get_channel_message(server_id, channel_id, message_id, user["id"])
+        if message["author_id"] != user["id"]:
+            require_moderator(server_id, user["id"])
+        if not database.delete_message(message_id, message["author_id"]):
+            raise HTTPException(status_code=404, detail="Message not found.")
+        await broadcast(
+            channel_id,
+            {"type": "message_deleted", "message_id": message_id},
+        )
+        return Response(status_code=204)
+
+    @app.post(
+        "/api/servers/{server_id}/channels/{channel_id}/messages/{message_id}/reactions"
+    )
+    async def add_message_reaction(
+        server_id: int,
+        channel_id: int,
+        message_id: int,
+        payload: MessageReactionInput,
+        user: dict = Depends(current_user),
+    ) -> dict:
+        get_channel_message(server_id, channel_id, message_id, user["id"])
+        database.add_message_reaction(message_id, user["id"], payload.emoji)
+        await broadcast(
+            channel_id,
+            {"type": "message_changed", "message_id": message_id},
+        )
+        return database.get_message(message_id, user["id"])
+
+    @app.delete(
+        "/api/servers/{server_id}/channels/{channel_id}/messages/{message_id}/reactions"
+    )
+    async def remove_message_reaction(
+        server_id: int,
+        channel_id: int,
+        message_id: int,
+        emoji: str = Query(min_length=1, max_length=16),
+        user: dict = Depends(current_user),
+    ) -> dict:
+        get_channel_message(server_id, channel_id, message_id, user["id"])
+        database.remove_message_reaction(message_id, user["id"], emoji)
+        await broadcast(
+            channel_id,
+            {"type": "message_changed", "message_id": message_id},
+        )
+        return database.get_message(message_id, user["id"])
+
+    @app.post(
+        "/api/servers/{server_id}/channels/{channel_id}/messages/{message_id}/pin"
+    )
+    async def pin_message(
+        server_id: int,
+        channel_id: int,
+        message_id: int,
+        user: dict = Depends(current_user),
+    ) -> dict:
+        require_moderator(server_id, user["id"])
+        get_channel_message(server_id, channel_id, message_id, user["id"])
+        database.set_message_pin(message_id, user["id"], True)
+        await broadcast(
+            channel_id,
+            {"type": "message_changed", "message_id": message_id},
+        )
+        return database.get_message(message_id, user["id"])
+
+    @app.delete(
+        "/api/servers/{server_id}/channels/{channel_id}/messages/{message_id}/pin"
+    )
+    async def unpin_message(
+        server_id: int,
+        channel_id: int,
+        message_id: int,
+        user: dict = Depends(current_user),
+    ) -> dict:
+        require_moderator(server_id, user["id"])
+        get_channel_message(server_id, channel_id, message_id, user["id"])
+        database.set_message_pin(message_id, user["id"], False)
+        await broadcast(
+            channel_id,
+            {"type": "message_changed", "message_id": message_id},
+        )
+        return database.get_message(message_id, user["id"])
+
+    @app.get(
+        "/api/servers/{server_id}/channels/{channel_id}/pins"
+    )
+    def list_pinned_messages(
+        server_id: int,
+        channel_id: int,
+        user: dict = Depends(current_user),
+    ) -> list[dict]:
+        require_membership(server_id, user["id"])
+        with database.connect() as connection:
+            ids = connection.execute(
+                """
+                SELECT messages.id FROM messages
+                JOIN channels ON channels.id = messages.channel_id
+                WHERE channels.id = ? AND channels.server_id = ?
+                  AND messages.pinned_at IS NOT NULL
+                ORDER BY messages.pinned_at DESC
+                """,
+                (channel_id, server_id),
+            ).fetchall()
+        return [
+            message
+            for row in ids
+            if (message := database.get_message(row["id"], user["id"])) is not None
+        ]
 
     @app.post(
         "/api/servers/{server_id}/channels/{channel_id}/files", status_code=201
@@ -655,9 +1286,10 @@ def create_app(
         channel_id: int,
         file: UploadFile = File(...),
         content: str = Form(default=""),
+        reply_to_id: int | None = Form(default=None),
         user: dict = Depends(current_user),
     ) -> dict:
-        require_membership(server_id, user["id"])
+        require_channel_send(server_id, channel_id, user["id"])
         with database.connect() as connection:
             channel = connection.execute(
                 "SELECT id FROM channels WHERE id = ? AND server_id = ?",
@@ -665,6 +1297,16 @@ def create_app(
             ).fetchone()
         if channel is None:
             raise HTTPException(status_code=404, detail="Channel not found.")
+        if reply_to_id is not None:
+            with database.connect() as connection:
+                reply = connection.execute(
+                    "SELECT 1 FROM messages WHERE id = ? AND channel_id = ?",
+                    (reply_to_id, channel_id),
+                ).fetchone()
+            if reply is None:
+                raise HTTPException(
+                    status_code=404, detail="Reply target not found in this channel."
+                )
 
         raw_content = content
         if not content.strip() and not file.filename:
@@ -706,6 +1348,7 @@ def create_app(
                 content_type=mimetypes.guess_type(file_name)[0]
                 or "application/octet-stream",
                 file_data=bytes(file_data),
+                reply_to_id=reply_to_id,
             )
         except sqlite3.IntegrityError:
             raise HTTPException(
@@ -755,12 +1398,35 @@ def create_app(
             connections = tuple(app.state.channel_connections.get(channel_id, ()))
         for connection in connections:
             try:
-                await connection.send_json({"type": "message", "message": message})
+                payload = (
+                    message
+                    if "type" in message
+                    else {"type": "message", "message": message}
+                )
+                await connection.send_json(payload)
             except (WebSocketDisconnect, RuntimeError):
                 async with app.state.connections_lock:
                     app.state.channel_connections.get(channel_id, set()).discard(
                         connection
                     )
+
+    async def broadcast_direct_message(
+        conversation_id: int, message: dict
+    ) -> None:
+        async with app.state.connections_lock:
+            connections = tuple(
+                app.state.direct_connections.get(conversation_id, ())
+            )
+        for connection in connections:
+            try:
+                await connection.send_json(
+                    {"type": "direct_message", "message": message}
+                )
+            except (WebSocketDisconnect, RuntimeError):
+                async with app.state.connections_lock:
+                    app.state.direct_connections.get(
+                        conversation_id, set()
+                    ).discard(connection)
 
     async def broadcast_server_event(
         channel_ids: list[int], payload: dict
@@ -808,10 +1474,16 @@ def create_app(
             await websocket.close(code=4401, reason="Authentication required.")
             return
         token = auth_message.get("token", "")
-        user_id = decode_access_token(token, app.state.secret_key)
+        claims = decode_access_token_claims(token, app.state.secret_key)
+        user_id = claims[0] if claims else None
         user = database.get_user(user_id) if user_id else None
-        if user is None or database.is_token_revoked(
+        if (
+            user is None
+            or claims is None
+            or user["auth_version"] != claims[1]
+            or database.is_token_revoked(
             hashlib.sha256(token.encode("utf-8")).hexdigest()
+            )
         ):
             await websocket.close(code=4401, reason="Invalid access token.")
             return
@@ -848,6 +1520,26 @@ def create_app(
                         {"type": "error", "detail": "Message content cannot be empty."}
                     )
                     continue
+                reply_to_id = payload.get("reply_to_id")
+                if reply_to_id is not None:
+                    if type(reply_to_id) is not int:
+                        await websocket.send_json(
+                            {"type": "error", "detail": "Reply target is invalid."}
+                        )
+                        continue
+                    with database.connect() as connection:
+                        reply = connection.execute(
+                            "SELECT 1 FROM messages WHERE id = ? AND channel_id = ?",
+                            (reply_to_id, channel_id),
+                        ).fetchone()
+                    if reply is None:
+                        await websocket.send_json(
+                            {
+                                "type": "error",
+                                "detail": "Reply target is not in this channel.",
+                            }
+                        )
+                        continue
                 policy_error = message_policy_error(user_id, server_id, content)
                 if policy_error:
                     await websocket.send_json(
@@ -855,8 +1547,18 @@ def create_app(
                     )
                     continue
                 try:
+                    require_channel_send(server_id, channel_id, user_id)
+                except HTTPException as error:
+                    await websocket.send_json(
+                        {"type": "error", "detail": error.detail}
+                    )
+                    continue
+                try:
                     message = database.create_message(
-                        channel_id, user_id, content.strip()
+                        channel_id,
+                        user_id,
+                        content.strip(),
+                        reply_to_id=reply_to_id,
                     )
                 except sqlite3.IntegrityError:
                     await websocket.close(
@@ -874,5 +1576,92 @@ def create_app(
                 app.state.websocket_tokens.pop(websocket, None)
                 app.state.websocket_channels.pop(websocket, None)
             app.state.metrics.user_disconnected(user_id)
+
+    @app.websocket("/api/dms/{conversation_id}/ws")
+    async def direct_message_websocket(
+        websocket: WebSocket, conversation_id: int
+    ) -> None:
+        await websocket.accept()
+        try:
+            auth_message = await asyncio.wait_for(
+                websocket.receive_json(), timeout=10
+            )
+        except (asyncio.TimeoutError, WebSocketDisconnect, ValueError):
+            await websocket.close(code=4401, reason="Authentication required.")
+            return
+        if (
+            not isinstance(auth_message, dict)
+            or auth_message.get("type") != "authenticate"
+        ):
+            await websocket.close(code=4401, reason="Authentication required.")
+            return
+        token = auth_message.get("token", "")
+        claims = decode_access_token_claims(token, app.state.secret_key)
+        user_id = claims[0] if claims else None
+        user = database.get_user(user_id) if user_id else None
+        if (
+            user is None
+            or claims is None
+            or user["auth_version"] != claims[1]
+            or database.is_token_revoked(
+                hashlib.sha256(token.encode("utf-8")).hexdigest()
+            )
+        ):
+            await websocket.close(code=4401, reason="Invalid access token.")
+            return
+        members = database.get_direct_conversation_members(conversation_id)
+        if members is None or user_id not in members:
+            await websocket.close(code=4404, reason="Conversation not found.")
+            return
+
+        app.state.event_loop = asyncio.get_running_loop()
+        async with app.state.connections_lock:
+            app.state.direct_connections.setdefault(
+                conversation_id, set()
+            ).add(websocket)
+            app.state.user_connections.setdefault(user_id, set()).add(websocket)
+            app.state.websocket_tokens[websocket] = hashlib.sha256(
+                token.encode("utf-8")
+            ).hexdigest()
+            app.state.websocket_direct_conversations[websocket] = conversation_id
+        try:
+            await websocket.send_json(
+                {"type": "direct_ready", "conversation_id": conversation_id}
+            )
+            while True:
+                payload = await websocket.receive_json()
+                content = payload.get("content") if isinstance(payload, dict) else None
+                if not isinstance(content, str) or not content.strip():
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "detail": "Message content cannot be empty.",
+                        }
+                    )
+                    continue
+                content = content.strip()
+                word_limit = database.get_settings()["message_word_limit"]
+                if len(content) > 4000 or len(content.split()) > word_limit:
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "detail": "Message exceeds the server's message limit.",
+                        }
+                    )
+                    continue
+                message = database.create_direct_message(
+                    conversation_id, user_id, content
+                )
+                await broadcast_direct_message(conversation_id, message)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            async with app.state.connections_lock:
+                app.state.direct_connections.get(
+                    conversation_id, set()
+                ).discard(websocket)
+                app.state.user_connections.get(user_id, set()).discard(websocket)
+                app.state.websocket_tokens.pop(websocket, None)
+                app.state.websocket_direct_conversations.pop(websocket, None)
 
     return app

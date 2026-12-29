@@ -11,7 +11,7 @@ $configuredPython = $env:ZIRCON_BUILD_PYTHON
 if (-not (Test-Path $buildPython)) {
     if ($uv) {
         $python = if ($configuredPython) { $configuredPython } else { "3.14" }
-        & $uv.Source venv --python $python $buildEnvironment
+        & $uv.Source venv --allow-existing --python $python $buildEnvironment
         if ($LASTEXITCODE -ne 0) {
             throw "Could not create the isolated build environment."
         }

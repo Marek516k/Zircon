@@ -15,6 +15,7 @@ from fastapi import FastAPI
 from starlette.websockets import WebSocketDisconnect
 
 from .app import create_app
+from .security import hash_password
 from .tunnel import CloudflareQuickTunnel
 
 async def _notify_server_deleted(app: FastAPI, channel_ids: list[int]) -> None:
@@ -61,6 +62,15 @@ async def _notify_data_restored(app: FastAPI) -> None:
             await websocket.close(
                 code=4404, reason="The server database was restored."
             )
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+
+async def _close_user_sessions(app: FastAPI, user_id: int) -> None:
+    async with app.state.connections_lock:
+        connections = tuple(app.state.user_connections.get(user_id, ()))
+    for websocket in connections:
+        try:
+            await websocket.close(code=4401, reason="Account password was reset.")
         except (WebSocketDisconnect, RuntimeError):
             pass
 
@@ -538,6 +548,42 @@ class OperationsConsole(cmd.Cmd):
             f"Account {user['username']} deleted from console."
         )
         self._write(f"Deleted account {user['username']!r} and its data.")
+
+    def do_resetpassword(self, argument: str) -> None:
+        """resetpassword <username> "<new-password>": reset a user's password."""
+        try:
+            parts = shlex.split(argument)
+        except ValueError as error:
+            self._write(f"Invalid command: {error}")
+            return
+        if len(parts) != 2 or not 6 <= len(parts[1]) <= 32:
+            self._write('Usage: resetpassword <username> "<new-password>" (6-32 characters)')
+            return
+        with self.app.state.database.connect() as connection:
+            user = connection.execute(
+                "SELECT id, username FROM users WHERE username = ?", (parts[0],)
+            ).fetchone()
+        if user is None:
+            self._write(f"No account exists for {parts[0]!r}.")
+            return
+        if not self.app.state.database.update_password(
+            user["id"], hash_password(parts[1])
+        ):
+            self._write("Could not update the account password.")
+            return
+
+        loop = self.app.state.event_loop
+        if loop is not None and loop.is_running():
+            future = asyncio.run_coroutine_threadsafe(
+                _close_user_sessions(self.app, user["id"]), loop
+            )
+            try:
+                future.result(timeout=5)
+            except TimeoutError:
+                self._write("Password reset, but active sessions could not be closed.")
+            except RuntimeError as error:
+                self._write(f"Password reset, but sessions could not be closed: {error}")
+        self._write(f"Password reset for {user['username']}; existing sessions were revoked.")
 
     def do_deletechannel(self, argument: str) -> None:
         """deletechannel <server-id> <channel-id> [--yes]: delete a channel and messages."""

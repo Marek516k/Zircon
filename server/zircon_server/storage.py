@@ -38,10 +38,12 @@ class Database:
                     id INTEGER PRIMARY KEY,
                     username TEXT NOT NULL COLLATE NOCASE UNIQUE,
                     password_hash TEXT NOT NULL,
+                    auth_version INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     nickname TEXT NOT NULL DEFAULT '',
                     avatar_data TEXT,
                     theme TEXT NOT NULL DEFAULT 'light',
+                    font_color TEXT,
                     accent_color TEXT NOT NULL DEFAULT 'green',
                     message_density TEXT NOT NULL DEFAULT 'comfortable',
                     highlight_tags INTEGER NOT NULL DEFAULT 1,
@@ -58,6 +60,7 @@ class Database:
                     server_id INTEGER NOT NULL REFERENCES chat_servers(id) ON DELETE CASCADE,
                     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                     joined_at TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'member',
                     PRIMARY KEY (server_id, user_id)
                 );
                 CREATE TABLE IF NOT EXISTS channels (
@@ -65,6 +68,7 @@ class Database:
                     server_id INTEGER NOT NULL REFERENCES chat_servers(id) ON DELETE CASCADE,
                     name TEXT NOT NULL,
                     created_at TEXT NOT NULL,
+                    read_only INTEGER NOT NULL DEFAULT 0,
                     UNIQUE (server_id, name)
                 );
                 CREATE TABLE IF NOT EXISTS messages (
@@ -72,10 +76,56 @@ class Database:
                     channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
                     author_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                     content TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    edited_at TEXT,
+                    reply_to_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+                    pinned_at TEXT,
+                    pinned_by INTEGER REFERENCES users(id) ON DELETE SET NULL
                 );
                 CREATE INDEX IF NOT EXISTS messages_channel_id_id
                     ON messages(channel_id, id DESC);
+                CREATE TABLE IF NOT EXISTS message_reactions (
+                    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    emoji TEXT NOT NULL,
+                    PRIMARY KEY (message_id, user_id, emoji)
+                );
+                CREATE TABLE IF NOT EXISTS channel_reads (
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+                    last_read_message_id INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (user_id, channel_id)
+                );
+                CREATE TABLE IF NOT EXISTS server_bans (
+                    server_id INTEGER NOT NULL REFERENCES chat_servers(id) ON DELETE CASCADE,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    banned_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                    banned_at TEXT NOT NULL,
+                    PRIMARY KEY (server_id, user_id)
+                );
+                CREATE TABLE IF NOT EXISTS direct_conversations (
+                    id INTEGER PRIMARY KEY,
+                    user_low_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    user_high_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    created_at TEXT NOT NULL,
+                    UNIQUE (user_low_id, user_high_id),
+                    CHECK (user_low_id < user_high_id)
+                );
+                CREATE TABLE IF NOT EXISTS direct_messages (
+                    id INTEGER PRIMARY KEY,
+                    conversation_id INTEGER NOT NULL REFERENCES direct_conversations(id) ON DELETE CASCADE,
+                    author_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    content TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS direct_messages_conversation_id_id
+                    ON direct_messages(conversation_id, id DESC);
+                CREATE TABLE IF NOT EXISTS direct_message_reads (
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    conversation_id INTEGER NOT NULL REFERENCES direct_conversations(id) ON DELETE CASCADE,
+                    last_read_message_id INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (user_id, conversation_id)
+                );
                 CREATE TABLE IF NOT EXISTS attachments (
                     message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
                     file_name TEXT NOT NULL,
@@ -117,10 +167,15 @@ class Database:
                 row["name"]
                 for row in connection.execute("PRAGMA table_info(users)").fetchall()
             }
+            if "auth_version" not in user_columns:
+                connection.execute(
+                    "ALTER TABLE users ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 0"
+                )
             profile_columns = {
                 "nickname": "TEXT NOT NULL DEFAULT ''",
                 "avatar_data": "TEXT",
                 "theme": "TEXT NOT NULL DEFAULT 'light'",
+                "font_color": "TEXT",
                 "accent_color": "TEXT NOT NULL DEFAULT 'green'",
                 "message_density": "TEXT NOT NULL DEFAULT 'comfortable'",
                 "highlight_tags": "INTEGER NOT NULL DEFAULT 1",
@@ -130,6 +185,36 @@ class Database:
                 if name not in user_columns:
                     connection.execute(
                         f"ALTER TABLE users ADD COLUMN {name} {definition}"
+                    )
+            membership_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(memberships)").fetchall()
+            }
+            if "role" not in membership_columns:
+                connection.execute(
+                    "ALTER TABLE memberships ADD COLUMN role TEXT NOT NULL DEFAULT 'member'"
+                )
+            channel_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(channels)").fetchall()
+            }
+            if "read_only" not in channel_columns:
+                connection.execute(
+                    "ALTER TABLE channels ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0"
+                )
+            message_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(messages)").fetchall()
+            }
+            for name, definition in {
+                "edited_at": "TEXT",
+                "reply_to_id": "INTEGER REFERENCES messages(id) ON DELETE SET NULL",
+                "pinned_at": "TEXT",
+                "pinned_by": "INTEGER REFERENCES users(id) ON DELETE SET NULL",
+            }.items():
+                if name not in message_columns:
+                    connection.execute(
+                        f"ALTER TABLE messages ADD COLUMN {name} {definition}"
                     )
 
     def backup_to(self, destination: str | Path) -> Path:
@@ -250,6 +335,10 @@ class Database:
                 "UPDATE channels SET server_id = ? WHERE server_id = ?",
                 (temporary_id, old_id),
             )
+            connection.execute(
+                "UPDATE server_bans SET server_id = ? WHERE server_id = ?",
+                (temporary_id, old_id),
+            )
         for new_id, old_id in enumerate(server_ids, start=1):
             temporary_id = -old_id
             connection.execute(
@@ -262,6 +351,10 @@ class Database:
             )
             connection.execute(
                 "UPDATE channels SET server_id = ? WHERE server_id = ?",
+                (new_id, temporary_id),
+            )
+            connection.execute(
+                "UPDATE server_bans SET server_id = ? WHERE server_id = ?",
                 (new_id, temporary_id),
             )
 
@@ -281,6 +374,10 @@ class Database:
                 "UPDATE messages SET channel_id = ? WHERE channel_id = ?",
                 (temporary_id, old_id),
             )
+            connection.execute(
+                "UPDATE channel_reads SET channel_id = ? WHERE channel_id = ?",
+                (temporary_id, old_id),
+            )
         for new_id, old_id in enumerate(channel_ids, start=1):
             temporary_id = -old_id
             connection.execute(
@@ -291,12 +388,17 @@ class Database:
                 "UPDATE messages SET channel_id = ? WHERE channel_id = ?",
                 (new_id, temporary_id),
             )
+            connection.execute(
+                "UPDATE channel_reads SET channel_id = ? WHERE channel_id = ?",
+                (new_id, temporary_id),
+            )
 
     def get_user_profile(self, user_id: int) -> dict:
         with self.connect() as connection:
             row = connection.execute(
                 """
-                SELECT nickname, avatar_data, theme, accent_color, message_density,
+                SELECT nickname, avatar_data, theme, font_color, accent_color,
+                       message_density,
                        highlight_tags,
                        notifications_enabled
                 FROM users WHERE id = ?
@@ -309,6 +411,7 @@ class Database:
             "nickname": row["nickname"],
             "avatar_data": row["avatar_data"],
             "theme": row["theme"],
+            "font_color": row["font_color"],
             "accent_color": row["accent_color"],
             "message_density": row["message_density"],
             "highlight_tags": bool(row["highlight_tags"]),
@@ -320,6 +423,7 @@ class Database:
             "nickname": "nickname",
             "avatar_data": "avatar_data",
             "theme": "theme",
+            "font_color": "font_color",
             "accent_color": "accent_color",
             "message_density": "message_density",
             "highlight_tags": "highlight_tags",
@@ -344,9 +448,24 @@ class Database:
     def get_user(self, user_id: int) -> sqlite3.Row | None:
         with self.connect() as connection:
             return connection.execute(
-                "SELECT id, username, password_hash FROM users WHERE id = ?",
+                """
+                SELECT id, username, password_hash, auth_version
+                FROM users WHERE id = ?
+                """,
                 (user_id,),
             ).fetchone()
+
+    def update_password(self, user_id: int, password_hash: str) -> bool:
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE users
+                SET password_hash = ?, auth_version = auth_version + 1
+                WHERE id = ?
+                """,
+                (password_hash, user_id),
+            )
+        return cursor.rowcount > 0
 
     def get_membership(self, server_id: int, user_id: int) -> bool:
         with self.connect() as connection:
@@ -360,7 +479,7 @@ class Database:
         with self.connect() as connection:
             members = connection.execute(
                 """
-                SELECT users.id, users.username, users.nickname
+                SELECT users.id, users.username, users.nickname, memberships.role
                 FROM memberships
                 JOIN users ON users.id = memberships.user_id
                 WHERE memberships.server_id = ?
@@ -369,6 +488,20 @@ class Database:
                 (server_id,),
             ).fetchall()
         return [dict(member) for member in members]
+
+    def get_server_role(self, server_id: int, user_id: int) -> str | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT CASE WHEN chat_servers.owner_id = ? THEN 'owner'
+                            ELSE memberships.role END AS role
+                FROM chat_servers
+                JOIN memberships ON memberships.server_id = chat_servers.id
+                WHERE chat_servers.id = ? AND memberships.user_id = ?
+                """,
+                (user_id, server_id, user_id),
+            ).fetchone()
+        return row["role"] if row else None
 
     def get_server_invite_code(self, server_id: int) -> str | None:
         with self.connect() as connection:
@@ -395,12 +528,115 @@ class Database:
             ).fetchone()
             if server is None:
                 raise ValueError("Chat server not found.")
-            if server["owner_id"] != actor_id:
-                raise PermissionError("Only the server owner can remove members.")
+            actor = connection.execute(
+                "SELECT role FROM memberships WHERE server_id = ? AND user_id = ?",
+                (server_id, actor_id),
+            ).fetchone()
+            if server["owner_id"] != actor_id and (
+                actor is None or actor["role"] != "moderator"
+            ):
+                raise PermissionError("Only the owner or a moderator can remove members.")
             if member_id == server["owner_id"]:
                 raise ValueError("The server owner cannot be removed.")
+            target = connection.execute(
+                "SELECT role FROM memberships WHERE server_id = ? AND user_id = ?",
+                (server_id, member_id),
+            ).fetchone()
+            if (
+                server["owner_id"] != actor_id
+                and target is not None
+                and target["role"] == "moderator"
+            ):
+                raise PermissionError("Moderators cannot remove other moderators.")
             cursor = connection.execute(
                 "DELETE FROM memberships WHERE server_id = ? AND user_id = ?",
+                (server_id, member_id),
+            )
+        return cursor.rowcount > 0
+
+    def leave_server(self, server_id: int, user_id: int) -> bool:
+        with self.connect() as connection:
+            server = connection.execute(
+                "SELECT owner_id FROM chat_servers WHERE id = ?", (server_id,)
+            ).fetchone()
+            if server is None:
+                return False
+            if server["owner_id"] == user_id:
+                raise ValueError(
+                    "Transfer ownership before leaving your server."
+                )
+            cursor = connection.execute(
+                "DELETE FROM memberships WHERE server_id = ? AND user_id = ?",
+                (server_id, user_id),
+            )
+        return cursor.rowcount > 0
+
+    def set_member_role(
+        self, server_id: int, member_id: int, role: str
+    ) -> bool:
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE memberships SET role = ?
+                WHERE server_id = ? AND user_id = ?
+                AND user_id != (SELECT owner_id FROM chat_servers WHERE id = ?)
+                """,
+                (role, server_id, member_id, server_id),
+            )
+        return cursor.rowcount > 0
+
+    def ban_server_member(
+        self, server_id: int, member_id: int, actor_id: int
+    ) -> bool:
+        with self.connect() as connection:
+            member = connection.execute(
+                """
+                SELECT chat_servers.owner_id, memberships.role
+                FROM chat_servers
+                JOIN memberships ON memberships.server_id = chat_servers.id
+                WHERE chat_servers.id = ? AND memberships.user_id = ?
+                """,
+                (server_id, member_id),
+            ).fetchone()
+            if member is None:
+                raise ValueError("Server member not found.")
+            actor = connection.execute(
+                """
+                SELECT chat_servers.owner_id, memberships.role
+                FROM chat_servers
+                JOIN memberships ON memberships.server_id = chat_servers.id
+                WHERE chat_servers.id = ? AND memberships.user_id = ?
+                """,
+                (server_id, actor_id),
+            ).fetchone()
+            if actor is None or (
+                actor["owner_id"] != actor_id and actor["role"] != "moderator"
+            ):
+                raise PermissionError("Only the owner or a moderator can ban members.")
+            if member["owner_id"] == member_id:
+                raise ValueError("The server owner cannot be banned.")
+            if (
+                actor["owner_id"] != actor_id
+                and member["role"] == "moderator"
+            ):
+                raise PermissionError("Moderators cannot ban other moderators.")
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO server_bans (server_id, user_id, banned_by, banned_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (server_id, member_id, actor_id, utc_now()),
+            )
+            connection.execute(
+                "DELETE FROM memberships WHERE server_id = ? AND user_id = ?",
+                (server_id, member_id),
+            )
+        return True
+
+    def unban_server_member(self, server_id: int, member_id: int) -> bool:
+        with self.connect() as connection:
+            cursor = connection.execute(
+                "DELETE FROM server_bans WHERE server_id = ? AND user_id = ?",
                 (server_id, member_id),
             )
         return cursor.rowcount > 0
@@ -528,10 +764,23 @@ class Database:
                 (server_id, name, utc_now()),
             )
             row = connection.execute(
-                "SELECT id, server_id, name, created_at FROM channels WHERE id = ?",
+                "SELECT id, server_id, name, created_at, read_only FROM channels WHERE id = ?",
                 (cursor.lastrowid,),
             ).fetchone()
         return dict(row)
+
+    def set_channel_read_only(
+        self, server_id: int, channel_id: int, read_only: bool
+    ) -> bool:
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE channels SET read_only = ?
+                WHERE id = ? AND server_id = ?
+                """,
+                (int(read_only), channel_id, server_id),
+            )
+        return cursor.rowcount > 0
 
     def delete_channel(
         self, server_id: int, channel_id: int, actor_id: int | None = None
@@ -599,15 +848,17 @@ class Database:
         file_name: str | None = None,
         content_type: str | None = None,
         file_data: bytes | None = None,
+        reply_to_id: int | None = None,
     ) -> dict:
         created_at = utc_now()
         with self.connect() as connection:
             cursor = connection.execute(
                 """
-                INSERT INTO messages (channel_id, author_id, content, created_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO messages
+                    (channel_id, author_id, content, created_at, reply_to_id)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (channel_id, author_id, content, created_at),
+                (channel_id, author_id, content, created_at, reply_to_id),
             )
             message_id = cursor.lastrowid
             if file_data is not None:
@@ -640,7 +891,304 @@ class Database:
                 """,
                 (message_id,),
             ).fetchone()
+        return self.get_message(message_id) or dict(row)
+
+    def get_message(
+        self, message_id: int, viewer_id: int | None = None
+    ) -> dict | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT messages.id, messages.channel_id, messages.author_id,
+                       users.username AS author_username,
+                       users.nickname AS author_nickname,
+                       users.avatar_data AS author_avatar_data, messages.content,
+                       messages.created_at, messages.edited_at, messages.reply_to_id,
+                       messages.pinned_at, messages.pinned_by,
+                       attachments.file_name, attachments.file_size,
+                       reply.content AS reply_content,
+                       reply_user.username AS reply_author_username
+                FROM messages
+                JOIN users ON users.id = messages.author_id
+                LEFT JOIN attachments ON attachments.message_id = messages.id
+                LEFT JOIN messages AS reply ON reply.id = messages.reply_to_id
+                LEFT JOIN users AS reply_user ON reply_user.id = reply.author_id
+                WHERE messages.id = ?
+                """,
+                (message_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            result = dict(row)
+            reactions = connection.execute(
+                """
+                SELECT emoji, COUNT(*) AS count,
+                       MAX(CASE WHEN user_id = ? THEN 1 ELSE 0 END) AS reacted
+                FROM message_reactions
+                WHERE message_id = ?
+                GROUP BY emoji
+                ORDER BY emoji
+                """,
+                (viewer_id if viewer_id is not None else -1, message_id),
+            ).fetchall()
+        result["reactions"] = [dict(reaction) for reaction in reactions]
+        return result
+
+    def edit_message(
+        self, message_id: int, author_id: int, content: str
+    ) -> dict | None:
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE messages SET content = ?, edited_at = ?
+                WHERE id = ? AND author_id = ?
+                """,
+                (content, utc_now(), message_id, author_id),
+            )
+        return self.get_message(message_id) if cursor.rowcount else None
+
+    def delete_message(self, message_id: int, author_id: int) -> bool:
+        with self.connect() as connection:
+            cursor = connection.execute(
+                "DELETE FROM messages WHERE id = ? AND author_id = ?",
+                (message_id, author_id),
+            )
+        return cursor.rowcount > 0
+
+    def add_message_reaction(
+        self, message_id: int, user_id: int, emoji: str
+    ) -> bool:
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """
+                INSERT OR IGNORE INTO message_reactions (message_id, user_id, emoji)
+                VALUES (?, ?, ?)
+                """,
+                (message_id, user_id, emoji),
+            )
+        return cursor.rowcount > 0
+
+    def remove_message_reaction(
+        self, message_id: int, user_id: int, emoji: str
+    ) -> bool:
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """
+                DELETE FROM message_reactions
+                WHERE message_id = ? AND user_id = ? AND emoji = ?
+                """,
+                (message_id, user_id, emoji),
+            )
+        return cursor.rowcount > 0
+
+    def set_message_pin(
+        self, message_id: int, user_id: int, pinned: bool
+    ) -> bool:
+        with self.connect() as connection:
+            if pinned:
+                cursor = connection.execute(
+                    """
+                    UPDATE messages SET pinned_at = ?, pinned_by = ?
+                    WHERE id = ?
+                    """,
+                    (utc_now(), user_id, message_id),
+                )
+            else:
+                cursor = connection.execute(
+                    """
+                    UPDATE messages SET pinned_at = NULL, pinned_by = NULL
+                    WHERE id = ?
+                    """,
+                    (message_id,),
+                )
+        return cursor.rowcount > 0
+
+    def mark_channel_read(self, user_id: int, channel_id: int) -> None:
+        with self.connect() as connection:
+            last_message = connection.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM messages WHERE channel_id = ?",
+                (channel_id,),
+            ).fetchone()[0]
+            connection.execute(
+                """
+                INSERT INTO channel_reads (user_id, channel_id, last_read_message_id)
+                VALUES (?, ?, ?)
+                ON CONFLICT(user_id, channel_id) DO UPDATE SET
+                    last_read_message_id = MAX(
+                        channel_reads.last_read_message_id, excluded.last_read_message_id
+                    )
+                """,
+                (user_id, channel_id, last_message),
+            )
+
+    def get_channel_unread_counts(self, user_id: int) -> dict[int, int]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT channels.id AS channel_id, COUNT(messages.id) AS unread
+                FROM memberships
+                JOIN channels ON channels.server_id = memberships.server_id
+                LEFT JOIN channel_reads
+                    ON channel_reads.channel_id = channels.id
+                   AND channel_reads.user_id = memberships.user_id
+                LEFT JOIN messages
+                    ON messages.channel_id = channels.id
+                   AND messages.id > COALESCE(channel_reads.last_read_message_id, 0)
+                   AND messages.author_id != memberships.user_id
+                WHERE memberships.user_id = ?
+                GROUP BY channels.id
+                """,
+                (user_id,),
+            ).fetchall()
+        return {row["channel_id"]: row["unread"] for row in rows}
+
+    def create_direct_conversation(
+        self, actor_id: int, other_user_id: int
+    ) -> dict | None:
+        if actor_id == other_user_id or self.get_user(other_user_id) is None:
+            return None
+        low_id, high_id = sorted((actor_id, other_user_id))
+        with self.connect() as connection:
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO direct_conversations
+                    (user_low_id, user_high_id, created_at)
+                VALUES (?, ?, ?)
+                """,
+                (low_id, high_id, utc_now()),
+            )
+            row = connection.execute(
+                """
+                SELECT direct_conversations.id, direct_conversations.created_at,
+                       users.id AS other_user_id, users.username AS other_username,
+                       users.nickname AS other_nickname
+                FROM direct_conversations
+                JOIN users ON users.id =
+                    CASE WHEN direct_conversations.user_low_id = ?
+                         THEN direct_conversations.user_high_id
+                         ELSE direct_conversations.user_low_id END
+                WHERE direct_conversations.user_low_id = ?
+                  AND direct_conversations.user_high_id = ?
+                """,
+                (actor_id, low_id, high_id),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_direct_conversations(self, user_id: int) -> list[dict]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT conversations.id, conversations.created_at,
+                       other.id AS other_user_id, other.username AS other_username,
+                       other.nickname AS other_nickname,
+                       latest.content AS last_message,
+                       latest.created_at AS last_message_at,
+                       (SELECT COUNT(*) FROM direct_messages unread
+                        WHERE unread.conversation_id = conversations.id
+                          AND unread.id > COALESCE(reads.last_read_message_id, 0)
+                          AND unread.author_id != ?) AS unread
+                FROM direct_conversations conversations
+                JOIN users other ON other.id =
+                    CASE WHEN conversations.user_low_id = ?
+                         THEN conversations.user_high_id
+                         ELSE conversations.user_low_id END
+                LEFT JOIN direct_message_reads reads
+                    ON reads.conversation_id = conversations.id
+                   AND reads.user_id = ?
+                LEFT JOIN direct_messages latest
+                    ON latest.id = (
+                        SELECT MAX(id) FROM direct_messages
+                        WHERE conversation_id = conversations.id
+                    )
+                WHERE conversations.user_low_id = ? OR conversations.user_high_id = ?
+                ORDER BY COALESCE(latest.id, 0) DESC, conversations.id DESC
+                """,
+                (user_id, user_id, user_id, user_id, user_id),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_direct_conversation_members(
+        self, conversation_id: int
+    ) -> tuple[int, int] | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT user_low_id, user_high_id
+                FROM direct_conversations WHERE id = ?
+                """,
+                (conversation_id,),
+            ).fetchone()
+        return (row["user_low_id"], row["user_high_id"]) if row else None
+
+    def create_direct_message(
+        self, conversation_id: int, author_id: int, content: str
+    ) -> dict:
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO direct_messages (conversation_id, author_id, content, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (conversation_id, author_id, content, utc_now()),
+            )
+            row = connection.execute(
+                """
+                SELECT direct_messages.id, direct_messages.conversation_id,
+                       direct_messages.author_id, users.username AS author_username,
+                       users.nickname AS author_nickname, direct_messages.content,
+                       direct_messages.created_at
+                FROM direct_messages
+                JOIN users ON users.id = direct_messages.author_id
+                WHERE direct_messages.id = ?
+                """,
+                (cursor.lastrowid,),
+            ).fetchone()
         return dict(row)
+
+    def get_direct_messages(
+        self, conversation_id: int, limit: int, before_id: int | None = None
+    ) -> list[dict]:
+        query = """
+            SELECT direct_messages.id, direct_messages.conversation_id,
+                   direct_messages.author_id, users.username AS author_username,
+                   users.nickname AS author_nickname, direct_messages.content,
+                   direct_messages.created_at
+            FROM direct_messages
+            JOIN users ON users.id = direct_messages.author_id
+            WHERE direct_messages.conversation_id = ?
+        """
+        parameters: list[object] = [conversation_id]
+        if before_id is not None:
+            query += " AND direct_messages.id < ?"
+            parameters.append(before_id)
+        query += " ORDER BY direct_messages.id DESC LIMIT ?"
+        parameters.append(limit)
+        with self.connect() as connection:
+            rows = connection.execute(query, parameters).fetchall()
+        return [dict(row) for row in reversed(rows)]
+
+    def mark_direct_messages_read(self, user_id: int, conversation_id: int) -> None:
+        with self.connect() as connection:
+            last_message = connection.execute(
+                """
+                SELECT COALESCE(MAX(id), 0) FROM direct_messages
+                WHERE conversation_id = ?
+                """,
+                (conversation_id,),
+            ).fetchone()[0]
+            connection.execute(
+                """
+                INSERT INTO direct_message_reads
+                    (user_id, conversation_id, last_read_message_id)
+                VALUES (?, ?, ?)
+                ON CONFLICT(user_id, conversation_id) DO UPDATE SET
+                    last_read_message_id = MAX(
+                        direct_message_reads.last_read_message_id,
+                        excluded.last_read_message_id
+                    )
+                """,
+                (user_id, conversation_id, last_message),
+            )
 
     def get_attachment(self, message_id: int) -> sqlite3.Row | None:
         with self.connect() as connection:

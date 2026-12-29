@@ -6,6 +6,101 @@
     text-rendering: optimizeLegibility;
 }
 
+.emoji-button {
+    display: grid;
+    width: 36px;
+    height: 36px;
+    flex: 0 0 auto;
+    place-items: center;
+    align-self: center;
+    border-radius: 8px !important;
+    padding: 0 !important;
+    color: var(--accent-strong) !important;
+    background: var(--soft-bg) !important;
+    font-size: 1.15rem;
+}
+
+.emoji-button:hover {
+    background: var(--accent-soft) !important;
+}
+
+.emoji-button:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+}
+
+.emoji-picker {
+    position: absolute;
+    z-index: 5;
+    right: 8px;
+    bottom: calc(100% + 9px);
+    display: grid;
+    width: min(304px, calc(100vw - 40px));
+    max-height: 220px;
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+    gap: 4px;
+    overflow-y: auto;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 8px;
+    background: var(--surface-bg);
+    box-shadow: 0 12px 32px rgba(12, 24, 19, 0.24);
+}
+
+.emoji-picker[hidden] {
+    display: none;
+}
+
+.emoji-picker button {
+    display: grid;
+    width: 32px;
+    height: 32px;
+    min-width: 32px;
+    min-height: 32px;
+    margin: 0;
+    place-items: center;
+    border: 0;
+    border-radius: 6px;
+    padding: 0;
+    color: var(--text);
+    background: transparent;
+    font-size: 1.1rem;
+    font-family: "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif;
+    line-height: 32px;
+    text-align: center;
+    vertical-align: middle;
+}
+
+.emoji-picker button:hover,
+.emoji-picker button:focus-visible,
+.message-form .emoji-picker button:hover,
+.message-form .emoji-picker button:focus-visible {
+    background: var(--soft-bg);
+}
+
+.message-form .emoji-picker button,
+.message-form .emoji-picker button:hover,
+.message-form .emoji-picker button:focus-visible {
+    width: 32px;
+    height: 32px;
+    min-width: 32px;
+    min-height: 32px;
+    margin: 0;
+    padding: 0;
+    align-self: center;
+    justify-self: center;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    font-weight: 400;
+    line-height: 32px;
+}
+
+.message-form .emoji-picker button:hover,
+.message-form .emoji-picker button:focus-visible {
+    background: var(--soft-bg);
+}
+
 * {
     box-sizing: border-box;
 }
@@ -161,12 +256,65 @@ input:disabled {
 
 .channel-list {
     display: flex;
-    flex: 1;
+    flex: 1 1 auto;
+    min-height: 0;
     flex-direction: column;
     min-height: 0;
     overflow-y: auto;
     padding: 12px 9px;
     gap: 4px;
+}
+
+.direct-message-sidebar {
+    max-height: 34%;
+    overflow-y: auto;
+    border-top: 1px solid rgba(38, 57, 48, 0.09);
+    padding: 8px 9px;
+}
+
+.direct-message-sidebar header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 2px 6px;
+}
+
+.direct-message-sidebar h2 {
+    margin: 0;
+    color: #68766f;
+    font-size: 0.72rem;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+}
+
+.direct-message-button {
+    display: flex;
+    width: 100%;
+    align-items: center;
+    justify-content: space-between;
+    border: 0;
+    border-radius: 7px;
+    padding: 8px 9px;
+    color: #68766f;
+    background: transparent;
+    text-align: left;
+}
+
+.direct-message-button:hover,
+.direct-message-button[aria-pressed="true"] {
+    color: #244e44;
+    background: #eaf1eb;
+}
+
+.unread-badge {
+    min-width: 20px;
+    border-radius: 10px;
+    padding: 2px 6px;
+    color: white;
+    background: #b44b40;
+    font-size: 0.68rem;
+    font-weight: 700;
+    text-align: center;
 }
 
 .channel-button {
@@ -342,7 +490,8 @@ input:disabled {
 
 .message-meta {
     display: flex;
-    align-items: baseline;
+    align-items: center;
+    min-height: 30px;
     gap: 9px;
 }
 
@@ -370,6 +519,141 @@ input:disabled {
     color: #929b94;
     font-size: 0.72rem;
     font-variant-numeric: tabular-nums;
+}
+
+.message-line {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+}
+
+.message-entry {
+    margin-left: 36px;
+    border-radius: 4px;
+    padding: 2px 6px;
+    transition: background-color 120ms ease;
+}
+
+.message-entry:hover,
+.message-entry:focus-within {
+    background: rgba(127, 127, 127, 0.12);
+}
+
+.message-line > p {
+    min-width: 0;
+    flex: 1;
+    margin: 0;
+    color: #3e4d45;
+    font-size: 0.92rem;
+    line-height: 1.5;
+    white-space: pre-wrap;
+}
+
+.message-actions {
+    position: absolute;
+    z-index: 2;
+    top: -1px;
+    right: 8px;
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 4px;
+    width: max-content;
+    max-width: calc(100vw - 32px);
+    border-radius: 8px;
+    padding: 4px;
+    background: var(--panel-bg);
+    box-shadow: 0 6px 18px rgba(12, 24, 19, 0.22);
+    visibility: hidden;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 120ms ease;
+}
+
+.message.message-actions-outside .message-actions {
+    right: auto;
+    left: calc(100% + 8px);
+}
+
+.message-entry:hover .message-actions,
+.message-entry:focus-within .message-actions {
+    visibility: visible;
+    opacity: 1;
+    pointer-events: auto;
+}
+
+.message-controls,
+.message-reactions {
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 4px;
+}
+
+.message-controls button {
+    display: grid;
+    width: 28px;
+    height: 28px;
+    place-items: center;
+    border: 0;
+    border-radius: 5px;
+    padding: 0;
+    color: var(--text);
+    background: transparent;
+    font-size: 0.72rem;
+}
+
+.message-controls button:hover,
+.message-reaction:hover {
+    background: var(--soft-bg);
+}
+
+.message-reaction {
+    display: flex;
+    min-height: 28px;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: 6px;
+    padding: 3px 7px;
+    color: var(--text);
+    background: transparent;
+    font-size: 0.72rem;
+}
+
+.message-action-icon {
+    font-size: 1rem !important;
+}
+
+.message-reaction[aria-pressed="true"] {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+}
+
+.message-quote {
+    margin: 0 0 5px;
+    border-left: 3px solid var(--accent);
+    padding-left: 8px;
+    color: var(--muted);
+    font-size: 0.78rem;
+}
+
+.message-pin-label,
+.message-edited-label {
+    color: var(--muted);
+    font-size: 0.7rem;
+}
+
+.reply-preview {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 12px 0;
+    color: var(--muted);
+    font-size: 0.75rem;
+}
+
+.reply-preview[hidden] {
+    display: none;
 }
 
 .message>p {
@@ -528,6 +812,72 @@ input:disabled {
 
 .app-dialog::backdrop {
     background: rgba(21, 37, 30, 0.42);
+}
+
+.confirm-dialog {
+    width: min(92vw, 390px);
+    padding: 0;
+}
+
+.confirm-form {
+    display: grid;
+    justify-items: center;
+    gap: 12px;
+    padding: 26px;
+    text-align: center;
+}
+
+.confirm-form h2 {
+    margin: 0;
+}
+
+.confirm-form p {
+    margin: 0;
+    color: var(--muted);
+    line-height: 1.5;
+}
+
+.confirm-icon {
+    display: grid;
+    width: 46px;
+    height: 46px;
+    place-items: center;
+    border-radius: 50%;
+    color: #fff;
+    background: #c84e45;
+    font-size: 1.8rem;
+    font-weight: 700;
+}
+
+.confirm-actions {
+    display: flex;
+    width: 100%;
+    justify-content: center;
+    gap: 10px;
+    margin-top: 8px;
+}
+
+.confirm-actions button {
+    min-width: 112px;
+}
+
+.confirm-actions .danger-button {
+    border: 0;
+    border-radius: 7px;
+    padding: 9px 15px;
+    color: #fff;
+    background: #c84e45;
+    font-weight: 700;
+}
+
+.confirm-actions .danger-button:hover {
+    background: #a93d35;
+}
+
+body[data-theme="dark"] .confirm-dialog,
+body[data-theme="abyss"] .confirm-dialog {
+    color: var(--text);
+    background: var(--panel-bg);
 }
 
 .dialog-form {
@@ -1121,7 +1471,7 @@ body {
 
 .message-list {
     padding: 22px;
-    gap: 12px;
+    gap: 0;
 }
 
 .empty-state {
@@ -1129,13 +1479,18 @@ body {
 }
 
 .message {
-    width: fit-content;
-    max-width: min(92%, 880px);
-    border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 12px 14px;
-    background: var(--surface-bg);
-    box-shadow: 0 5px 18px rgba(31, 58, 47, 0.045);
+    position: relative;
+    width: 100%;
+    max-width: none;
+    border: 0;
+    border-radius: 0;
+    padding: 3px 8px;
+    background: transparent;
+    box-shadow: none;
+}
+
+.message + .message {
+    margin-top: 12px;
 }
 
 .message-meta strong {
@@ -1162,6 +1517,7 @@ body {
 }
 
 .message-form {
+    position: relative;
     margin: 0 18px 18px;
     border-color: var(--border);
     border-radius: 13px;
@@ -1199,6 +1555,12 @@ body {
     color: var(--text);
     background: var(--panel-bg);
     box-shadow: 0 28px 90px rgba(15, 31, 24, 0.28);
+}
+
+.confirm-dialog {
+    border-color: var(--border);
+    color: var(--text);
+    background: var(--panel-bg);
 }
 
 .dialog-form h2,
@@ -1399,6 +1761,13 @@ body[data-theme="abyss"] .chat-panel {
     background: var(--surface-bg);
 }
 
+.settings-field input[type="color"] {
+    width: 100%;
+    min-height: 42px;
+    padding: 5px;
+    cursor: pointer;
+}
+
 .settings-field input[type="file"] {
     width: 100%;
     min-height: 0;
@@ -1415,9 +1784,10 @@ body[data-theme="abyss"] .chat-panel {
     border-radius: 7px;
     padding: 7px 10px;
     color: var(--text);
-    background: var(--soft-bg);
-    font: inherit;
-    cursor: pointer;
+}
+
+.message-line > p {
+    color: var(--message-text-color, var(--text));
 }
 
 .settings-grid {
@@ -1806,6 +2176,7 @@ body[data-message-density="compact"] .message {
         width: min(96vw, 600px);
         max-height: 92vh;
     }
+
     .settings-heading,
     .settings-section {
         padding-inline: 17px;
@@ -1817,6 +2188,23 @@ body[data-message-density="compact"] .message {
         min-width: 0;
     }
 }
+
+@media (hover: none) {
+    .message-actions {
+        position: static;
+        width: fit-content;
+        max-width: 100%;
+        margin: 5px 0 0;
+        border: 0;
+        padding: 0;
+        background: transparent;
+        box-shadow: none;
+        visibility: visible;
+        opacity: 1;
+        pointer-events: auto;
+    }
+}
+
 @media (max-width: 740px) {
     #neutralinoapp {
         grid-template-columns: 58px minmax(120px, 185px) minmax(0, 1fr);
@@ -1854,5 +2242,9 @@ body[data-message-density="compact"] .message {
     }
     .message {
         max-width: 100%;
+    }
+    .emoji-button {
+        width: 30px;
+        height: 30px;
     }
 }

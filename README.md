@@ -67,7 +67,7 @@ Retention can be set from 1 to 3650 days. Expired log files are removed automati
 
 ## Personal profile settings
 
-Open the gear beside your account name to set a nickname, upload a small profile picture, choose the light, dark, or Abyss Blue theme, and enable `@tag` highlighting. Optional desktop notifications alert you when someone mentions your username or nickname in the open channel; the app asks for notification permission when you enable them.
+Open the gear beside your account name to set a nickname, upload a small profile picture, choose the light, dark, or Abyss Blue theme, customize message text color, adjust message spacing, and enable `@tag` highlighting. Message actions appear on hover (or keyboard focus), while remaining visible on touch devices. Optional desktop notifications alert you when someone mentions your username or nickname in the open channel; the app asks for notification permission when you enable them.
 
 ## Sign-in and server ownership
 
@@ -75,7 +75,15 @@ Login and registration requests are limited to 10 per client IP in a rolling min
 
 Signing out invalidates that access token on the server and closes WebSocket connections using it. Other sessions for the same account remain signed in.
 
-The server owner can open the gear in the channel sidebar to view and regenerate the invite code, remove members, transfer ownership to another member, and delete channels. Only the owner can create channels. Regenerating an invite code immediately invalidates the previous code.
+From **Settings → Account security**, a signed-in user can change their password or delete their account. Changing a password revokes all existing sessions. Account deletion permanently removes that user's messages and any servers they own. There is no email-based recovery; the host can reset a password in the operations console:
+
+```text
+resetpassword <username> "<new-password>"
+```
+
+Server members can leave from the server management dialog. The owner must transfer ownership first. The owner can open the gear in the channel sidebar to view and regenerate the invite code, assign moderators, transfer ownership, manage channels, and set a channel to read-only. Owners and moderators can remove or ban members; banned users cannot rejoin until unbanned. Only the owner can create channels, assign moderators, and change channel permissions.
+
+Members can edit their own messages in the chat composer, delete messages, reply, and react with emoji using the composer picker. Messages use a flat, grouped chat layout with a subtle hover highlight. Owners and moderators can also moderate messages and pin them. Direct messages are one-to-one text conversations started by entering the other account's username. Unread counts appear beside channels and direct conversations.
 
 ## Message history
 

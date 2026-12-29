@@ -5,7 +5,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Zircon</title>
-    <link rel="stylesheet" href="main.css?v=11">
+    <link rel="stylesheet" href="main.css?v=19">
 </head>
 
 <body>
@@ -23,6 +23,13 @@
                 <button class="icon-button" id="open-channel-dialog" type="button" aria-label="Create a channel" title="Create a channel" disabled>+</button>
             </header>
             <div class="channel-list" id="channel-list"></div>
+            <section class="direct-message-sidebar" aria-label="Direct messages">
+                <header>
+                    <h2>Direct messages</h2>
+                    <button class="icon-button" id="new-direct-message" type="button" aria-label="Start a direct message" title="Start a direct message">+</button>
+                </header>
+                <div id="direct-message-list"></div>
+            </section>
             <section class="account-panel">
                 <div class="account-avatar" id="account-avatar" aria-hidden="true">?</div>
                 <span class="account-name" id="account-name">Connecting...</span>
@@ -37,6 +44,7 @@
                     <h2 id="channel-heading">Welcome to Zircon</h2>
                     <p id="connection-status" role="status">Connecting to your server...</p>
                 </div>
+                <button class="secondary-button" id="show-pins" type="button" hidden>Pins</button>
                 <p class="chat-notice" id="chat-notice" role="status" aria-live="polite"></p>
             </header>
             <form class="message-search" id="message-search-form">
@@ -54,12 +62,18 @@
             <form class="message-form" id="message-form">
                 <label class="visually-hidden" for="message-input">Write a message</label>
                 <div class="message-input-wrap">
+                    <div class="reply-preview" id="reply-preview" hidden>
+                        <span id="reply-preview-text"></span>
+                        <button id="cancel-reply" type="button" aria-label="Cancel reply or edit">×</button>
+                    </div>
                     <input id="message-input" name="content" type="text" maxlength="4000" placeholder="Choose a channel to start chatting..." autocomplete="off" disabled>
                 </div>
                 <input class="visually-hidden" id="attachment-input" type="file" disabled>
                 <label class="attachment-button" for="attachment-input" aria-label="Choose a file to attach" title="Choose a file to attach">+</label>
+                <button class="emoji-button" id="emoji-picker-toggle" type="button" aria-label="Choose emoji" title="Choose emoji" aria-expanded="false" aria-controls="emoji-picker" disabled>😊</button>
                 <span class="attachment-name" id="attachment-name" aria-live="polite"></span>
                 <button type="submit" id="send-button" disabled>Send</button>
+                <div class="emoji-picker" id="emoji-picker" role="dialog" aria-label="Choose an emoji" hidden></div>
             </form>
         </section>
     </main>
@@ -94,7 +108,7 @@
     </dialog>
 
     <dialog id="server-management-dialog" class="app-dialog">
-        <section class="dialog-form">
+        <section class="dialog-form invite-management">
             <h2>Manage server</h2>
             <div class="settings-field">
                 <label for="server-invite-code">Invite code</label>
@@ -106,16 +120,64 @@
         <section class="dialog-form">
             <h2>Members</h2>
             <div id="server-members" class="management-list"></div>
-            <label for="transfer-owner">Transfer ownership</label>
-            <select id="transfer-owner"></select>
-            <button id="transfer-ownership" type="button">Transfer ownership</button>
+            <div class="ownership-management">
+                <label for="transfer-owner">Transfer ownership</label>
+                <select id="transfer-owner"></select>
+                <button id="transfer-ownership" type="button">Transfer ownership</button>
+            </div>
             <p class="dialog-message" id="member-message" role="status"></p>
         </section>
-        <section class="dialog-form">
+        <section class="dialog-form channel-management">
             <h2>Channels</h2>
             <div id="server-channels" class="management-list"></div>
             <p class="dialog-message" id="channel-management-message" role="status"></p>
         </section>
+        <section class="dialog-form">
+            <h2>Moderation</h2>
+            <div id="server-bans" class="management-list"></div>
+            <p class="dialog-message" id="moderation-message" role="status"></p>
+        </section>
+        <button class="secondary-button" id="leave-server" type="button">Leave server</button>
+        <button class="dialog-close" type="button" data-close-dialog>Done</button>
+    </dialog>
+
+    <dialog id="direct-message-dialog" class="app-dialog">
+        <form class="dialog-form" id="direct-message-form">
+            <h2>Start a direct message</h2>
+            <label for="direct-message-username">Username</label>
+            <input id="direct-message-username" name="username" type="text" minlength="3" maxlength="32" required>
+            <button type="submit">Open conversation</button>
+            <p class="dialog-message" id="direct-message-message" role="status"></p>
+        </form>
+        <button class="dialog-close" type="button" data-close-dialog>Done</button>
+    </dialog>
+
+    <dialog id="pins-dialog" class="app-dialog">
+        <section class="dialog-form">
+            <h2>Pinned messages</h2>
+            <div id="pinned-messages" class="management-list"></div>
+        </section>
+        <button class="dialog-close" type="button" data-close-dialog>Done</button>
+    </dialog>
+
+    <dialog id="account-security-dialog" class="app-dialog">
+        <form class="dialog-form" id="password-change-form">
+            <h2>Change password</h2>
+            <label for="current-password">Current password</label>
+            <input id="current-password" name="current_password" type="password" minlength="6" maxlength="32" required autocomplete="current-password">
+            <label for="new-password">New password</label>
+            <input id="new-password" name="new_password" type="password" minlength="6" maxlength="32" required autocomplete="new-password">
+            <button type="submit">Change password</button>
+            <p class="dialog-message" id="password-change-message" role="status"></p>
+        </form>
+        <form class="dialog-form" id="delete-account-form">
+            <h2>Delete account</h2>
+            <p>This permanently deletes your account, messages, and any servers you own.</p>
+            <label for="delete-account-password">Confirm password</label>
+            <input id="delete-account-password" name="password" type="password" minlength="6" maxlength="32" required autocomplete="current-password">
+            <button type="submit">Delete my account</button>
+            <p class="dialog-message" id="delete-account-message" role="status"></p>
+        </form>
         <button class="dialog-close" type="button" data-close-dialog>Done</button>
     </dialog>
 
@@ -169,6 +231,11 @@
                             <option value="comfortable">Comfortable</option>
                             <option value="compact">Compact</option>
                         </select>
+                    </div>
+                    <div class="settings-field">
+                        <label for="profile-font-color">Message text color</label>
+                        <input id="profile-font-color" name="font_color" type="color" value="#20352e">
+                        <button class="secondary-button" id="reset-font-color" type="button">Use theme default</button>
                     </div>
                 </div>
                 <fieldset class="accent-picker">
@@ -233,10 +300,18 @@
                 <label class="setting-toggle">
                     <span class="toggle-copy">
                         <strong>Desktop notifications</strong>
-                        <span>Get notified when someone mentions you in the open channel.</span>
+                        <span>Get notified when someone mentions you in a server channel or direct message.</span>
                     </span>
                     <input class="setting-checkbox" id="notifications-enabled" name="notifications_enabled" type="checkbox">
                 </label>
+            </section>
+
+            <section class="settings-section" aria-labelledby="account-security-title">
+                <div class="settings-section-heading">
+                    <h3 id="account-security-title">Account security</h3>
+                    <p>Update your password or remove your account.</p>
+                </div>
+                <button class="secondary-button" id="open-account-security" type="button">Manage account security</button>
             </section>
 
             <footer class="settings-actions">
@@ -247,9 +322,21 @@
         <button class="dialog-close settings-done" type="button" data-close-dialog>Done</button>
     </dialog>
 
+    <dialog id="delete-message-dialog" class="app-dialog confirm-dialog" aria-labelledby="delete-message-title">
+        <form class="dialog-form confirm-form" id="delete-message-form">
+            <div class="confirm-icon" aria-hidden="true">×</div>
+            <h2 id="delete-message-title">Delete message?</h2>
+            <p>This removes the message for everyone. This cannot be undone.</p>
+            <div class="confirm-actions">
+                <button class="secondary-button" id="cancel-delete-message" type="button">Cancel</button>
+                <button class="danger-button" type="submit">Delete message</button>
+            </div>
+        </form>
+    </dialog>
+
     <script src="js/neutralino.js"></script>
     <script src="js/server_url.js?v=1"></script>
-    <script src="js/main.js?v=10"></script>
+    <script src="js/main.js?v=16"></script>
 
 </body>
 

@@ -28,12 +28,15 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return False
     return hmac.compare_digest(actual_hash, expected_hash)
 
-def create_access_token(user_id: int, secret_key: str) -> str:
+def create_access_token(
+    user_id: int, secret_key: str, auth_version: int = 0
+) -> str:
     payload = json.dumps(
         {
             "sub": user_id,
             "exp": int(time.time()) + TOKEN_LIFETIME_SECONDS,
             "jti": secrets.token_urlsafe(24),
+            "ver": auth_version,
         },
         separators=(",", ":"),
     ).encode("utf-8")
@@ -44,7 +47,9 @@ def create_access_token(user_id: int, secret_key: str) -> str:
     encoded_signature = base64.urlsafe_b64encode(signature).rstrip(b"=").decode("ascii")
     return f"{encoded_payload}.{encoded_signature}"
 
-def decode_access_token(token: str, secret_key: str) -> int | None:
+def decode_access_token_claims(
+    token: str, secret_key: str
+) -> tuple[int, int] | None:
     if not isinstance(token, str):
         return None
     try:
@@ -66,10 +71,19 @@ def decode_access_token(token: str, secret_key: str) -> int | None:
             return None
         user_id = claims.get("sub")
         expires_at = claims.get("exp")
-        if type(user_id) is not int or type(expires_at) is not int:
+        auth_version = claims.get("ver", 0)
+        if (
+            type(user_id) is not int
+            or type(expires_at) is not int
+            or type(auth_version) is not int
+        ):
             return None
         if expires_at <= int(time.time()):
             return None
-        return user_id
+        return user_id, auth_version
     except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
         return None
+
+def decode_access_token(token: str, secret_key: str) -> int | None:
+    claims = decode_access_token_claims(token, secret_key)
+    return claims[0] if claims else None

@@ -38,23 +38,42 @@ const messageWarning = document.getElementById("message-warning");
 const attachmentInput = document.getElementById("attachment-input");
 const attachmentName = document.getElementById("attachment-name");
 const sendButton = document.getElementById("send-button");
+const emojiPickerToggle = document.getElementById("emoji-picker-toggle");
+const emojiPicker = document.getElementById("emoji-picker");
+const deleteMessageDialog = document.getElementById("delete-message-dialog");
+const deleteMessageForm = document.getElementById("delete-message-form");
+let pendingMessageDelete = null;
 const chatNotice = document.getElementById("chat-notice");
+const directMessageList = document.getElementById("direct-message-list");
+const replyPreview = document.getElementById("reply-preview");
+const replyPreviewText = document.getElementById("reply-preview-text");
 const noticeTimer = { id: null };
 const state = {
     user: null,
     servers: [],
     channels: [],
+    directConversations: [],
     selectedServer: null,
     selectedChannel: null,
+    selectedConversation: null,
+    serverRole: "member",
+    unread: { channels: {}, direct_messages: {} },
+    notifiedActivity: new Set(),
+    activityInitialized: false,
+    replyTo: null,
+    editingMessage: null,
+    reactionTarget: null,
     websocket: null,
     reconnectTimer: null,
     selectionVersion: 0,
+    activeView: "channel",
     maxFileSizeMb: 10,
     messageWordLimit: 500,
     profile: {
         nickname: "",
         avatar_data: null,
         theme: "light",
+        font_color: null,
         accent_color: "green",
         message_density: "comfortable",
         highlight_tags: true,
@@ -141,21 +160,29 @@ async function apiRequest(path, options = {}) {
 
 async function startApp() {
     try {
-        const [settings, servers, profile] = await Promise.all([
+        const [settings, servers, profile, conversations, unread] = await Promise.all([
             apiRequest("/settings"),
             apiRequest("/servers"),
-            apiRequest("/me/settings")
+            apiRequest("/me/settings"),
+            apiRequest("/dms"),
+            apiRequest("/unread")
         ]);
         state.maxFileSizeMb = settings.max_file_size_mb;
         state.messageWordLimit = settings.message_word_limit;
         updateMessageWarning();
         state.servers = servers;
         state.profile = profile;
+        state.directConversations = conversations;
+        state.unread = unread;
         applyTheme();
         renderAccountProfile();
         renderServers();
+        renderDirectConversations();
+        await refreshActivity(false);
         if (state.servers.length) {
             await selectServer(state.servers[0]);
+        } else if (state.directConversations.length) {
+            await selectDirectConversation(state.directConversations[0]);
         } else {
             serverName.textContent = "Your servers";
             setEmptyState("Add a server or join one using an invite code.");
@@ -175,16 +202,27 @@ async function refreshServers(deletedServerId) {
         if (selectedServerId && selectedServerId !== deletedServerId) {
             state.selectedServer =
                 servers.find((server) => server.id === selectedServerId) || null;
+            if (state.selectedServer) {
+                state.serverRole =
+                    state.selectedServer.owner_id ===
+                        (state.user && state.user.id) ?
+                        "owner" :
+                        (await apiRequest(
+                            `/servers/${selectedServerId}/role`
+                        )).role;
+            }
         }
         updateServerControls();
         if (state.selectedServer && state.selectedServer.id === deletedServerId) {
             state.selectedServer = null;
             state.selectedChannel = null;
+            state.selectedConversation = null;
             state.channels = [];
             disconnectWebSocket();
             updateServerControls();
             state.messages.clear();
             renderServers();
+            renderDirectConversations();
             channelList.replaceChildren();
             serverName.textContent = "Your servers";
             channelHeading.textContent = "Choose a channel";
@@ -192,6 +230,8 @@ async function refreshServers(deletedServerId) {
             setEmptyState("Choose a server to see its channels.");
             if (servers.length) {
                 await selectServer(servers[0]);
+            } else if (state.directConversations.length) {
+                await selectDirectConversation(state.directConversations[0]);
             } else {
                 setEmptyState("Add a server or join one using an invite code.");
                 connectionStatus.textContent =
@@ -231,6 +271,7 @@ async function refreshChannels() {
             state.messages.clear();
             messageInput.disabled = true;
             attachmentInput.disabled = true;
+            emojiPickerToggle.disabled = true;
             sendButton.disabled = true;
             channelHeading.textContent = "Choose a channel";
             connectionStatus.textContent = "Create a channel to start chatting.";
@@ -279,6 +320,22 @@ function applyTheme() {
     document.body.dataset.theme = state.profile.theme;
     document.body.dataset.accent = state.profile.accent_color;
     document.body.dataset.messageDensity = state.profile.message_density;
+    if (state.profile.font_color) {
+        document.body.style.setProperty(
+            "--message-text-color",
+            state.profile.font_color
+        );
+    } else {
+        document.body.style.removeProperty("--message-text-color");
+    }
+}
+
+function defaultMessageFontColor(theme) {
+    return {
+        light: "#20352e",
+        dark: "#dfe8ee",
+        abyss: "#dbeaff"
+    }[theme] || "#20352e";
 }
 
 function renderServers() {
@@ -305,13 +362,22 @@ function updateServerControls() {
         state.user &&
         state.selectedServer.owner_id === state.user.id
     );
-    document.getElementById("manage-server").hidden = !isOwner;
-    document.getElementById("open-channel-dialog").disabled = !isOwner;
+    document.getElementById("manage-server").hidden =
+        state.activeView !== "channel" ||
+        (!isOwner && state.serverRole !== "moderator");
+    document.getElementById("open-channel-dialog").disabled =
+        state.activeView !== "channel" || !isOwner;
 }
 
 async function selectServer(server) {
     state.selectedServer = server;
     state.selectedChannel = null;
+    state.selectedConversation = null;
+    state.activeView = "channel";
+    state.serverRole = server.owner_id === (state.user && state.user.id) ?
+        "owner" :
+        "member";
+    clearComposerContext();
     state.selectionVersion++;
     disconnectWebSocket();
     state.messages.clear();
@@ -326,13 +392,24 @@ async function selectServer(server) {
     connectionStatus.textContent = "Loading channels...";
     messageInput.disabled = true;
     attachmentInput.disabled = true;
+    emojiPickerToggle.disabled = true;
     sendButton.disabled = true;
     updateServerControls();
     renderServers();
+    renderDirectConversations();
+    document.getElementById("show-pins").hidden = true;
     channelList.replaceChildren();
     setEmptyState("Choose a channel to see its messages.");
 
     try {
+        if (state.serverRole !== "owner") {
+            const role = await apiRequest(`/servers/${server.id}/role`);
+            if (!state.selectedServer || state.selectedServer.id !== server.id) {
+                return;
+            }
+            state.serverRole = role.role;
+            updateServerControls();
+        }
         const channels = await apiRequest(`/servers/${server.id}/channels`);
         if (state.selectedServer && state.selectedServer.id !== server.id) {
             return;
@@ -356,20 +433,174 @@ function renderChannels(channels) {
         const button = document.createElement("button");
         button.type = "button";
         button.className = "channel-button";
-        button.textContent = `#  ${channel.name}`;
+        const label = document.createElement("span");
+        label.textContent =
+            `#  ${channel.name}${channel.read_only ? " (read-only)" : ""}`;
+        button.append(label);
         button.dataset.channelId = String(channel.id);
         button.setAttribute(
             "aria-pressed",
             String(state.selectedChannel && state.selectedChannel.id === channel.id)
         );
+        appendUnreadBadge(button, state.unread.channels[channel.id]);
         button.addEventListener("click", () => void selectChannel(channel));
         channelList.append(button);
+    }
+}
+
+function appendUnreadBadge(container, count) {
+    if (!count) {
+        return;
+    }
+    const badge = document.createElement("span");
+    badge.className = "unread-badge";
+    badge.textContent = count > 99 ? "99+" : String(count);
+    container.append(badge);
+}
+
+function renderDirectConversations() {
+    directMessageList.replaceChildren();
+    for (const conversation of state.directConversations) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "direct-message-button";
+        button.setAttribute(
+            "aria-pressed",
+            String(
+                state.selectedConversation &&
+                state.selectedConversation.id === conversation.id
+            )
+        );
+        const name = document.createElement("span");
+        name.textContent = displayName(
+            conversation.other_username,
+            conversation.other_nickname
+        );
+        button.append(name);
+        appendUnreadBadge(
+            button,
+            state.unread.direct_messages[conversation.id]
+        );
+        button.addEventListener("click", () => {
+            void selectDirectConversation(conversation);
+        });
+        directMessageList.append(button);
+    }
+}
+
+async function refreshUnread() {
+    try {
+        state.unread = await apiRequest("/unread");
+        renderChannels(state.channels);
+        renderDirectConversations();
+    } catch (error) {
+        showNotice(error.message);
+    }
+}
+
+async function refreshDirectConversations() {
+    try {
+        state.directConversations = await apiRequest("/dms");
+        renderDirectConversations();
+    } catch (error) {
+        showNotice(error.message);
+    }
+}
+
+async function refreshActivity(notify = true) {
+    try {
+        const messages = await apiRequest("/activity");
+        for (const message of messages.reverse()) {
+            const key =
+                `${message.conversation_id ? "direct" : "channel"}:${message.id}`;
+            if (!state.notifiedActivity.has(key)) {
+                if (state.activityInitialized && notify) {
+                    notifyForMessage(message);
+                }
+                state.notifiedActivity.add(key);
+            }
+        }
+        state.activityInitialized = true;
+        if (state.notifiedActivity.size > 500) {
+            state.notifiedActivity = new Set(
+                Array.from(state.notifiedActivity).slice(-250)
+            );
+        }
+    } catch (error) {
+        showNotice(error.message);
+    }
+}
+
+async function selectDirectConversation(conversation) {
+    const version = ++state.selectionVersion;
+    state.activeView = "direct";
+    state.selectedChannel = null;
+    state.selectedConversation = conversation;
+    clearComposerContext();
+    disconnectWebSocket();
+    state.messages.clear();
+    state.historyHasMore = false;
+    state.historyLoading = false;
+    state.searchActive = false;
+    messageSearchInput.value = "";
+    messageSearchInput.disabled = true;
+    messageSearchStatus.textContent = "";
+    updateHistoryControls();
+    renderChannels(state.channels);
+    renderDirectConversations();
+    updateServerControls();
+    channelHeading.textContent = `@ ${displayName(
+        conversation.other_username,
+        conversation.other_nickname
+    )}`;
+    connectionStatus.textContent = "Loading messages...";
+    messageInput.disabled = false;
+    messageInput.placeholder =
+        `Message @${displayName(
+            conversation.other_username,
+            conversation.other_nickname
+        )}`;
+    attachmentInput.disabled = true;
+    attachmentInput.value = "";
+    attachmentName.textContent = "";
+    emojiPickerToggle.disabled = false;
+    sendButton.disabled = false;
+    document.getElementById("show-pins").hidden = true;
+    setEmptyState("No direct messages yet. Say hello.");
+    try {
+        const messages = await apiRequest(
+            `/dms/${conversation.id}/messages?limit=50`
+        );
+        if (version !== state.selectionVersion) {
+            return;
+        }
+        for (const message of messages) {
+            state.messages.set(message.id, message);
+        }
+        state.historyHasMore = messages.length === 50;
+        updateHistoryControls();
+        renderMessages();
+        await authorizedFetch(`/dms/${conversation.id}/read`, {
+            method: "POST"
+        });
+        void refreshUnread();
+        connectionStatus.textContent = "Connecting to direct messages...";
+        connectDirectWebSocket(conversation.id);
+    } catch (error) {
+        if (version === state.selectionVersion) {
+            connectionStatus.textContent = "Could not load messages.";
+            showNotice(error.message);
+        }
     }
 }
 
 async function selectChannel(channel) {
     const version = ++state.selectionVersion;
     state.selectedChannel = channel;
+    state.selectedConversation = null;
+    state.activeView = "channel";
+    clearComposerContext();
+    renderDirectConversations();
     disconnectWebSocket();
     state.messages.clear();
     state.historyHasMore = false;
@@ -379,13 +610,22 @@ async function selectChannel(channel) {
     messageSearchInput.disabled = false;
     messageSearchStatus.textContent = "";
     updateHistoryControls();
+    updateServerControls();
+    document.getElementById("show-pins").hidden = false;
     renderChannels(state.channels);
     channelHeading.textContent = `# ${channel.name}`;
     connectionStatus.textContent = "Loading messages...";
-    messageInput.disabled = false;
-    attachmentInput.disabled = false;
-    sendButton.disabled = false;
-    messageInput.placeholder = `Message #${channel.name}`;
+    const canSend = !channel.read_only ||
+        state.serverRole === "owner" || state.serverRole === "moderator";
+    attachmentInput.value = "";
+    attachmentName.textContent = "";
+    messageInput.disabled = !canSend;
+    attachmentInput.disabled = !canSend;
+    emojiPickerToggle.disabled = !canSend;
+    sendButton.disabled = !canSend;
+    messageInput.placeholder = canSend ?
+        `Message #${channel.name}` :
+        "This channel is read-only.";
     setEmptyState("No messages yet. Start the conversation.");
 
     try {
@@ -397,6 +637,13 @@ async function selectChannel(channel) {
         }
         for (const message of messages) {
             state.messages.set(message.id, message);
+        }
+        if (!document.hidden) {
+            await authorizedFetch(
+                `/servers/${state.selectedServer.id}/channels/${channel.id}/read`,
+                { method: "POST" }
+            );
+            void refreshUnread();
         }
         state.historyHasMore = messages.length === 50;
         updateHistoryControls();
@@ -413,7 +660,8 @@ async function selectChannel(channel) {
 
 function updateHistoryControls() {
     loadOlderMessagesButton.hidden =
-        !state.selectedChannel || !state.historyHasMore || state.searchActive;
+        (!state.selectedChannel && !state.selectedConversation) ||
+        !state.historyHasMore || state.searchActive;
     loadOlderMessagesButton.disabled = state.historyLoading;
     clearMessageSearchButton.hidden = !state.searchActive;
     messageSearchInput.disabled = !state.selectedChannel;
@@ -422,12 +670,16 @@ function updateHistoryControls() {
 }
 
 async function loadOlderMessages() {
-    if (!state.selectedServer || !state.selectedChannel ||
+    const isDirect = state.activeView === "direct";
+    if ((!isDirect && (!state.selectedServer || !state.selectedChannel)) ||
+        (isDirect && !state.selectedConversation) ||
         !state.historyHasMore || state.historyLoading || state.searchActive) {
         return;
     }
-    const serverId = state.selectedServer.id;
-    const channelId = state.selectedChannel.id;
+    const serverId = state.selectedServer && state.selectedServer.id;
+    const channelId = state.selectedChannel && state.selectedChannel.id;
+    const conversationId =
+        state.selectedConversation && state.selectedConversation.id;
     const version = state.selectionVersion;
     let oldestMessageId = Infinity;
     for (const messageId of state.messages.keys()) {
@@ -443,10 +695,11 @@ async function loadOlderMessages() {
     state.historyLoading = true;
     updateHistoryControls();
     try {
-        const messages = await apiRequest(
+        const path = isDirect ?
+            `/dms/${conversationId}/messages?limit=50&before_id=${oldestMessageId}` :
             `/servers/${serverId}/channels/${channelId}/messages` +
-            `?limit=50&before_id=${oldestMessageId}`
-        );
+                `?limit=50&before_id=${oldestMessageId}`;
+        const messages = await apiRequest(path);
         if (version !== state.selectionVersion) {
             return;
         }
@@ -513,6 +766,20 @@ function renderMessages() {
             article.append(header);
             messageList.append(article);
         }
+        const entry = document.createElement("div");
+        entry.className = "message-entry";
+        entry.tabIndex = state.activeView === "channel" ? 0 : -1;
+        article.append(entry);
+        if (message.reply_to_id && message.reply_content) {
+            const quote = document.createElement("blockquote");
+            quote.className = "message-quote";
+            quote.textContent =
+                `Replying to ${message.reply_author_username || "a message"}: ` +
+                message.reply_content.slice(0, 180);
+            entry.append(quote);
+        }
+        const line = document.createElement("div");
+        line.className = "message-line";
         if (message.content) {
             const content = document.createElement("p");
             if (state.profile.highlight_tags) {
@@ -520,8 +787,15 @@ function renderMessages() {
             } else {
                 content.textContent = message.content;
             }
-            article.append(content);
+            line.append(content);
         }
+        if (message.edited_at) {
+            const edited = document.createElement("span");
+            edited.className = "message-edited-label";
+            edited.textContent = "edited";
+            line.append(edited);
+        }
+        entry.append(line);
         if (message.file_name) {
             const attachment = document.createElement("button");
             attachment.type = "button";
@@ -532,13 +806,310 @@ function renderMessages() {
                 void downloadAttachment(message, serverId)
                     .catch((error) => showNotice(error.message));
             });
-            article.append(attachment);
+            entry.append(attachment);
+        }
+        if (state.activeView === "channel") {
+            renderMessageActions(entry, message);
+        }
+        if (message.pinned_at) {
+            const pinned = document.createElement("span");
+            pinned.className = "message-pin-label";
+            pinned.textContent = "Pinned";
+            entry.append(pinned);
         }
         previousMessage = message;
+    }
+    for (const group of messageList.querySelectorAll(".message")) {
+        const actionBars = Array.from(
+            group.querySelectorAll(".message-actions")
+        );
+        if (!actionBars.length) {
+            continue;
+        }
+        const groupBounds = group.getBoundingClientRect();
+        const actionWidth = Math.max(
+            ...actionBars.map((actions) => actions.getBoundingClientRect().width)
+        );
+        const timeBounds = group.querySelector(".message-meta time")
+            .getBoundingClientRect();
+        const listBounds = messageList.getBoundingClientRect();
+        const headerSpace = groupBounds.right - timeBounds.right;
+        const rightSpace = listBounds.right - groupBounds.right;
+        if (
+            headerSpace < actionWidth + 8 &&
+            rightSpace >= actionWidth + 8
+        ) {
+            group.classList.add("message-actions-outside");
+        }
     }
     if (shouldScroll) {
         messageList.scrollTop = messageList.scrollHeight;
     }
+}
+
+function renderMessageActions(entry, message) {
+    const actions = document.createElement("div");
+    actions.className = "message-actions";
+    const reactions = document.createElement("div");
+    reactions.className = "message-reactions";
+    for (const reaction of message.reactions || []) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "message-reaction";
+        button.textContent = `${reaction.emoji} ${reaction.count}`;
+        button.setAttribute("aria-pressed", String(reaction.reacted));
+        button.addEventListener("click", () => {
+            void toggleMessageReaction(message, reaction.emoji, reaction.reacted);
+        });
+        reactions.append(button);
+    }
+    const addReaction = document.createElement("button");
+    addReaction.type = "button";
+    addReaction.className = "message-reaction";
+    addReaction.textContent = "+";
+    addReaction.title = "Add reaction";
+    addReaction.setAttribute("aria-label", "Add reaction");
+    addReaction.addEventListener("click", () => {
+        openEmojiPicker(message);
+    });
+    reactions.append(addReaction);
+    actions.append(reactions);
+
+    const controls = document.createElement("div");
+    controls.className = "message-controls";
+    const canSend = !state.selectedChannel.read_only ||
+        state.serverRole === "owner" || state.serverRole === "moderator";
+    if (canSend) {
+        const reply = document.createElement("button");
+        reply.type = "button";
+        reply.className = "message-action-icon";
+        reply.textContent = "↩";
+        reply.title = "Reply";
+        reply.setAttribute("aria-label", "Reply");
+        reply.addEventListener("click", () => {
+            clearComposerContext();
+            state.replyTo = message;
+            updateReplyPreview();
+            messageInput.focus();
+        });
+        controls.append(reply);
+    }
+    const canManage = message.author_id === (state.user && state.user.id) ||
+        state.serverRole === "owner" || state.serverRole === "moderator";
+    if (canManage) {
+        const edit = document.createElement("button");
+        edit.type = "button";
+        edit.className = "message-action-icon";
+        edit.textContent = "✎";
+        edit.title = "Edit";
+        edit.setAttribute("aria-label", "Edit");
+        edit.addEventListener("click", () => {
+            clearComposerContext();
+            state.editingMessage = message;
+            messageInput.value = message.content || "";
+            messageInput.disabled = false;
+            sendButton.disabled = false;
+            emojiPickerToggle.disabled = false;
+            attachmentInput.disabled = true;
+            attachmentInput.value = "";
+            attachmentName.textContent = "";
+            sendButton.textContent = "Save";
+            updateReplyPreview();
+            updateMessageWarning();
+            messageInput.focus();
+            messageInput.setSelectionRange(
+                messageInput.value.length,
+                messageInput.value.length
+            );
+        });
+        controls.append(edit);
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "message-action-icon";
+        remove.textContent = "×";
+        remove.title = "Delete";
+        remove.setAttribute("aria-label", "Delete");
+        remove.addEventListener("click", () => {
+            pendingMessageDelete = message;
+            deleteMessageDialog.showModal();
+        });
+        controls.append(remove);
+    }
+    if (state.serverRole === "owner" || state.serverRole === "moderator") {
+        const pin = document.createElement("button");
+        pin.type = "button";
+        pin.className = "message-action-icon";
+        pin.textContent = "⌖";
+        pin.title = message.pinned_at ? "Unpin" : "Pin";
+        pin.setAttribute("aria-label", message.pinned_at ? "Unpin" : "Pin");
+        pin.addEventListener("click", () => {
+            void setMessagePin(message, !message.pinned_at);
+        });
+        controls.append(pin);
+    }
+    actions.append(controls);
+    entry.append(actions);
+}
+
+function messageApiPath(message) {
+    return `/servers/${state.selectedServer.id}/channels/${message.channel_id}` +
+        `/messages/${message.id}`;
+}
+
+async function deleteMessage(message) {
+    try {
+        await authorizedFetch(messageApiPath(message), { method: "DELETE" });
+        state.messages.delete(message.id);
+        renderMessages();
+    } catch (error) {
+        showNotice(error.message);
+    }
+}
+
+deleteMessageForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const message = pendingMessageDelete;
+    pendingMessageDelete = null;
+    deleteMessageDialog.close();
+    if (message) {
+        void deleteMessage(message);
+    }
+});
+
+document.getElementById("cancel-delete-message").addEventListener("click", () => {
+    pendingMessageDelete = null;
+    deleteMessageDialog.close();
+});
+
+deleteMessageDialog.addEventListener("cancel", () => {
+    pendingMessageDelete = null;
+});
+
+async function toggleMessageReaction(message, emoji, reacted) {
+    try {
+        const path = `${messageApiPath(message)}/reactions`;
+        const updated = reacted ?
+            await apiRequest(`${path}?emoji=${encodeURIComponent(emoji)}`, {
+                method: "DELETE"
+            }) :
+            await apiRequest(path, {
+                method: "POST",
+                body: JSON.stringify({ emoji })
+            });
+        state.messages.set(updated.id, updated);
+        renderMessages();
+    } catch (error) {
+        showNotice(error.message);
+    }
+}
+
+async function setMessagePin(message, pinned) {
+    try {
+        const method = pinned ? "POST" : "DELETE";
+        const updated = await apiRequest(`${messageApiPath(message)}/pin`, {
+            method
+        });
+        state.messages.set(updated.id, updated);
+        renderMessages();
+    } catch (error) {
+        showNotice(error.message);
+    }
+}
+
+function updateReplyPreview() {
+    if (!replyPreview) {
+        return;
+    }
+    const activeMessage = state.editingMessage || state.replyTo;
+    const editing = Boolean(state.editingMessage);
+    replyPreview.hidden = !activeMessage;
+    replyPreviewText.textContent = editing ?
+        `Editing message from ${activeMessage.author_username}` :
+        state.replyTo ?
+            `Replying to ${state.replyTo.author_username}: ` +
+                (state.replyTo.content || "attachment").slice(0, 100) :
+            "";
+    document.getElementById("cancel-reply").setAttribute(
+        "aria-label",
+        editing ? "Cancel edit" : "Cancel reply"
+    );
+}
+
+function clearComposerContext() {
+    const wasEditing = Boolean(state.editingMessage);
+    state.replyTo = null;
+    state.editingMessage = null;
+    state.reactionTarget = null;
+    closeEmojiPicker();
+    if (wasEditing) {
+        messageInput.value = "";
+        attachmentInput.value = "";
+        attachmentName.textContent = "";
+        sendButton.textContent = "Send";
+        updateMessageWarning();
+    }
+    const canSend = state.activeView === "direct" ?
+        Boolean(state.selectedConversation) :
+        Boolean(
+            state.selectedChannel &&
+            (!state.selectedChannel.read_only ||
+                state.serverRole === "owner" ||
+                state.serverRole === "moderator")
+        );
+    messageInput.disabled = !canSend;
+    sendButton.disabled = !canSend;
+    emojiPickerToggle.disabled = !canSend;
+    attachmentInput.disabled = !canSend || state.activeView === "direct";
+    updateReplyPreview();
+}
+
+const commonEmojis = [
+    "😀", "😃", "😄", "😁", "😆", "😂", "🤣", "😊",
+    "🙂", "😉", "😍", "🥰", "😘", "😎", "🤔", "🙄",
+    "😢", "😭", "😡", "🤯", "🥳", "🤗", "👍", "👎",
+    "👏", "🙌", "🙏", "❤️", "💔", "🔥", "🎉", "✨",
+    "✅", "❌", "💯", "👀", "🤝", "💀", "☕", "🌟"
+];
+
+for (const emoji of commonEmojis) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = emoji;
+    button.title = emoji;
+    button.setAttribute("aria-label", emoji);
+    button.addEventListener("click", () => {
+        const reactionTarget = state.reactionTarget;
+        closeEmojiPicker();
+        if (reactionTarget) {
+            const existing = (reactionTarget.reactions || []).find(
+                (reaction) => reaction.emoji === emoji
+            );
+            void toggleMessageReaction(
+                reactionTarget,
+                emoji,
+                Boolean(existing && existing.reacted)
+            );
+            return;
+        }
+        const start = messageInput.selectionStart;
+        const end = messageInput.selectionEnd;
+        messageInput.setRangeText(emoji, start, end, "end");
+        messageInput.dispatchEvent(new Event("input", { bubbles: true }));
+        messageInput.focus();
+    });
+    emojiPicker.append(button);
+}
+
+function openEmojiPicker(reactionTarget = null) {
+    state.reactionTarget = reactionTarget;
+    emojiPicker.hidden = false;
+    emojiPickerToggle.setAttribute("aria-expanded", "true");
+}
+
+function closeEmojiPicker() {
+    emojiPicker.hidden = true;
+    emojiPickerToggle.setAttribute("aria-expanded", "false");
+    state.reactionTarget = null;
 }
 
 function sameAuthorAndMinute(left, right) {
@@ -611,6 +1182,12 @@ function notifyForMessage(message) {
         !isMentioned(message.content)) {
         return;
     }
+    const key =
+        `${message.conversation_id ? "direct" : "channel"}:${message.id}`;
+    if (state.notifiedActivity.has(key)) {
+        return;
+    }
+    state.notifiedActivity.add(key);
     if (typeof Notification === "undefined" || Notification.permission !== "granted") {
         return;
     }
@@ -701,10 +1278,31 @@ function connectWebSocket(serverId, channelId) {
                 state.messages.set(payload.message.id, payload.message);
                 renderMessages();
             }
+            if (!document.hidden) {
+                void authorizedFetch(
+                    `/servers/${serverId}/channels/${channelId}/read`,
+                    { method: "POST" }
+                );
+            }
             notifyForMessage(payload.message);
-        } else if (payload.type === "data_restored") {
+            void refreshUnread();
+        } else if (payload.type === "message_updated" ||
+            payload.type === "message_changed") {
+            void refreshMessageItem(serverId, channelId, payload.message_id);
+        } else if (payload.type === "message_deleted") {
+            state.messages.delete(payload.message_id);
+            for (const message of state.messages.values()) {
+                if (message.reply_to_id === payload.message_id) {
+                    message.reply_to_id = null;
+                    message.reply_content = null;
+                    message.reply_author_username = null;
+                }
+            }
+            renderMessages();
+        } else if (payload.type === "data_restored" ||
+            payload.type === "server_state_changed") {
             state.websocket = null;
-            websocket.close(4404, "The server database was restored.");
+            websocket.close(4404, "Server data changed.");
             window.location.reload();
         } else if (payload.type === "server_deleted") {
             websocket.close(4404, "This chat server was deleted.");
@@ -745,6 +1343,134 @@ function connectWebSocket(serverId, channelId) {
             }
         }, 2000);
     });
+}
+
+function connectDirectWebSocket(conversationId) {
+    if (state.reconnectTimer !== null) {
+        clearTimeout(state.reconnectTimer);
+        state.reconnectTimer = null;
+    }
+    const websocketUrl = new URL(apiUrl);
+    websocketUrl.protocol = websocketUrl.protocol === "https:" ? "wss:" : "ws:";
+    websocketUrl.pathname =
+        `${websocketUrl.pathname.replace(/\/+$/, "")}/api/dms/${conversationId}/ws`;
+    websocketUrl.search = "";
+    websocketUrl.hash = "";
+    let websocket;
+    try {
+        websocket = new WebSocket(websocketUrl);
+    } catch (error) {
+        connectionStatus.textContent = "Could not connect to direct messages.";
+        return;
+    }
+    state.websocket = websocket;
+    websocket.addEventListener("open", () => {
+        if (state.websocket !== websocket) {
+            return;
+        }
+        connectionStatus.textContent = "Authenticating...";
+        websocket.send(JSON.stringify({ type: "authenticate", token: accessToken }));
+    });
+    websocket.addEventListener("message", (event) => {
+        if (state.websocket !== websocket) {
+            return;
+        }
+        let payload;
+        try {
+            payload = JSON.parse(event.data);
+        } catch (error) {
+            showNotice("The chat server sent an unreadable response.");
+            return;
+        }
+        if (payload.type === "direct_ready") {
+            connectionStatus.textContent = "Connected";
+            void refreshDirectMessageHistory(conversationId);
+        } else if (payload.type === "direct_message" && payload.message) {
+            if (state.activeView === "direct" &&
+                state.selectedConversation &&
+                state.selectedConversation.id === conversationId) {
+                state.messages.set(payload.message.id, payload.message);
+                renderMessages();
+                if (!document.hidden) {
+                    void authorizedFetch(`/dms/${conversationId}/read`, {
+                        method: "POST"
+                    });
+                }
+            }
+            notifyForMessage(payload.message);
+            void refreshDirectConversations();
+            void refreshUnread();
+        } else if (payload.type === "server_state_changed") {
+            state.directWebsocket = null;
+            websocket.close(4404, "Server data changed.");
+            window.location.reload();
+        } else if (payload.type === "conversation_deleted") {
+            state.websocket = null;
+            websocket.close(4404, "This conversation was deleted.");
+            void refreshDirectConversations().then(() => {
+                if (state.selectedConversation &&
+                    state.selectedConversation.id === conversationId) {
+                    state.selectedConversation = null;
+                    state.messages.clear();
+                    setEmptyState("This direct conversation is no longer available.");
+                }
+            });
+        } else if (payload.type === "error") {
+            showNotice(payload.detail || "The chat server rejected that message.");
+        }
+    });
+    websocket.addEventListener("close", (event) => {
+        if (state.websocket !== websocket) {
+            return;
+        }
+        state.websocket = null;
+        if (event.code === 4401 || event.code === 4404) {
+            connectionStatus.textContent = "Could not join this conversation.";
+            showNotice(event.reason || "The chat server rejected the connection.");
+            return;
+        }
+        connectionStatus.textContent = "Disconnected. Reconnecting...";
+        state.reconnectTimer = setTimeout(() => {
+            if (state.activeView === "direct" &&
+                state.selectedConversation &&
+                state.selectedConversation.id === conversationId) {
+                connectDirectWebSocket(conversationId);
+            }
+        }, 2000);
+    });
+}
+
+async function refreshDirectMessageHistory(conversationId) {
+    try {
+        const messages = await apiRequest(`/dms/${conversationId}/messages`);
+        if (state.activeView !== "direct" ||
+            !state.selectedConversation ||
+            state.selectedConversation.id !== conversationId) {
+            return;
+        }
+        for (const message of messages) {
+            state.messages.set(message.id, message);
+        }
+        state.historyHasMore = messages.length === 50;
+        updateHistoryControls();
+        renderMessages();
+    } catch (error) {
+        showNotice(error.message);
+    }
+}
+
+async function refreshMessageItem(serverId, channelId, messageId) {
+    try {
+        const message = await apiRequest(
+            `/servers/${serverId}/channels/${channelId}/messages/${messageId}`
+        );
+        if (state.selectedChannel && state.selectedChannel.id === channelId) {
+            state.messages.set(message.id, message);
+            renderMessages();
+        }
+    } catch (error) {
+        showNotice(error.message);
+    }
 }
 
 async function refreshMessageHistory(serverId, channelId) {
@@ -823,6 +1549,47 @@ loadOlderMessagesButton.addEventListener("click", () => {
     void loadOlderMessages();
 });
 
+document.getElementById("show-pins").addEventListener("click", async() => {
+    if (!state.selectedServer || !state.selectedChannel) {
+        return;
+    }
+    try {
+        const messages = await apiRequest(
+            `/servers/${state.selectedServer.id}/channels/${state.selectedChannel.id}/pins`
+        );
+        const list = document.getElementById("pinned-messages");
+        list.replaceChildren();
+        if (!messages.length) {
+            const empty = document.createElement("p");
+            empty.className = "empty-state";
+            empty.textContent = "No pinned messages in this channel.";
+            list.append(empty);
+        }
+        for (const message of messages) {
+            const row = document.createElement("div");
+            row.className = "management-row";
+            const content = document.createElement("span");
+            content.textContent =
+                `${message.author_username}: ${message.content || "Attachment"}`;
+            row.append(content);
+            if (state.serverRole === "owner" || state.serverRole === "moderator") {
+                const unpin = document.createElement("button");
+                unpin.type = "button";
+                unpin.textContent = "Unpin";
+                unpin.addEventListener("click", async() => {
+                    await setMessagePin(message, false);
+                    row.remove();
+                });
+                row.append(unpin);
+            }
+            list.append(row);
+        }
+        document.getElementById("pins-dialog").showModal();
+    } catch (error) {
+        showNotice(error.message);
+    }
+});
+
 function disconnectWebSocket() {
     if (state.reconnectTimer !== null) {
         clearTimeout(state.reconnectTimer);
@@ -839,9 +1606,44 @@ messageForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     const content = messageInput.value.trim();
     const file = attachmentInput.files[0];
+    const isDirect = state.activeView === "direct";
     if (Number.isInteger(state.messageWordLimit) &&
         countWords(content) > state.messageWordLimit) {
         updateMessageWarning();
+        return;
+    }
+    if (state.editingMessage) {
+        if (!content) {
+            showNotice("Message cannot be empty.");
+            return;
+        }
+        const editingMessage = state.editingMessage;
+        const editingServerId = state.selectedServer && state.selectedServer.id;
+        const editingChannelId = state.selectedChannel && state.selectedChannel.id;
+        const path = messageApiPath(editingMessage);
+        sendButton.disabled = true;
+        try {
+            const updated = await apiRequest(path, {
+                method: "PATCH",
+                body: JSON.stringify({ content })
+            });
+            if (state.editingMessage === editingMessage) {
+                clearComposerContext();
+            }
+            if (
+                state.selectedServer &&
+                state.selectedServer.id === editingServerId &&
+                state.selectedChannel &&
+                state.selectedChannel.id === editingChannelId
+            ) {
+                state.messages.set(updated.id, updated);
+                renderMessages();
+            }
+        } catch (error) {
+            showNotice(error.message);
+        } finally {
+            sendButton.disabled = messageInput.disabled;
+        }
         return;
     }
     if (file) {
@@ -854,6 +1656,9 @@ messageForm.addEventListener("submit", async (event) => {
         const formData = new FormData();
         formData.append("file", file);
         formData.append("content", content);
+        if (state.replyTo) {
+            formData.append("reply_to_id", String(state.replyTo.id));
+        }
         sendButton.disabled = true;
         attachmentInput.disabled = true;
         try {
@@ -875,6 +1680,8 @@ messageForm.addEventListener("submit", async (event) => {
             messageInput.value = "";
             attachmentInput.value = "";
             attachmentName.textContent = "";
+            state.replyTo = null;
+            updateReplyPreview();
         } catch (error) {
             showNotice(error.message);
         } finally {
@@ -883,18 +1690,54 @@ messageForm.addEventListener("submit", async (event) => {
         }
         return;
     }
-    if (!content || state.websocket && state.websocket.readyState !== WebSocket.OPEN) {
+    if (!content || !state.websocket ||
+        state.websocket.readyState !== WebSocket.OPEN) {
         if (content) {
             showNotice("Wait for the chat connection before sending a message.");
         }
         return;
     }
-    state.websocket.send(JSON.stringify({ content }));
+    state.websocket.send(JSON.stringify({
+        content,
+        ...(isDirect ? {} : {
+            reply_to_id: state.replyTo ? state.replyTo.id : null
+        })
+    }));
     messageInput.value = "";
+    state.replyTo = null;
+    updateReplyPreview();
     updateMessageWarning();
 });
 
 messageInput.addEventListener("input", updateMessageWarning);
+emojiPickerToggle.addEventListener("click", () => {
+    if (emojiPicker.hidden) {
+        openEmojiPicker();
+    } else {
+        closeEmojiPicker();
+    }
+});
+
+document.addEventListener("pointerdown", (event) => {
+    if (
+        !emojiPicker.contains(event.target) &&
+        event.target !== emojiPickerToggle
+    ) {
+        closeEmojiPicker();
+    }
+});
+
+document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !emojiPicker.hidden) {
+        closeEmojiPicker();
+    }
+});
+
+document.getElementById("cancel-reply").addEventListener("click", () => {
+    clearComposerContext();
+});
+
+emojiPickerToggle.setAttribute("aria-expanded", "false");
 
 attachmentInput.addEventListener("change", () => {
     const file = attachmentInput.files[0];
@@ -998,6 +1841,42 @@ document.getElementById("create-channel-form").addEventListener("submit", async(
     }
 });
 
+document.getElementById("new-direct-message").addEventListener("click", () => {
+    document.getElementById("direct-message-message").textContent = "";
+    document.getElementById("direct-message-dialog").showModal();
+});
+
+document.getElementById("direct-message-form").addEventListener(
+    "submit",
+    async(event) => {
+        event.preventDefault();
+        const form = event.currentTarget;
+        const button = form.querySelector('button[type="submit"]');
+        const message = document.getElementById("direct-message-message");
+        button.disabled = true;
+        message.textContent = "";
+        try {
+            const conversation = await apiRequest("/dms", {
+                method: "POST",
+                body: JSON.stringify({
+                    username: form.elements.username.value.trim()
+                })
+            });
+            await refreshDirectConversations();
+            const savedConversation = state.directConversations.find(
+                (item) => item.id === conversation.id
+            ) || conversation;
+            form.reset();
+            document.getElementById("direct-message-dialog").close();
+            await selectDirectConversation(savedConversation);
+        } catch (error) {
+            message.textContent = error.message;
+        } finally {
+            button.disabled = false;
+        }
+    }
+);
+
 const serverManagementDialog =
     document.getElementById("server-management-dialog");
 const inviteCodeInput = document.getElementById("server-invite-code");
@@ -1005,6 +1884,7 @@ const inviteMessage = document.getElementById("invite-message");
 const memberMessage = document.getElementById("member-message");
 const channelManagementMessage =
     document.getElementById("channel-management-message");
+const moderationMessage = document.getElementById("moderation-message");
 
 document.getElementById("manage-server").addEventListener("click", () => {
     void loadServerManagement();
@@ -1018,18 +1898,34 @@ async function loadServerManagement() {
     inviteMessage.textContent = "";
     memberMessage.textContent = "";
     channelManagementMessage.textContent = "";
+    moderationMessage.textContent = "";
     try {
-        const [invite, members, channels] = await Promise.all([
-            apiRequest(`/servers/${serverId}/invite`),
+        const isOwner = state.serverRole === "owner";
+        const requests = [
             apiRequest(`/servers/${serverId}/members`),
-            apiRequest(`/servers/${serverId}/channels`)
-        ]);
+            apiRequest(`/servers/${serverId}/channels`),
+            apiRequest(`/servers/${serverId}/bans`)
+        ];
+        if (isOwner) {
+            requests.push(apiRequest(`/servers/${serverId}/invite`));
+        }
+        const [members, channels, bans, invite] = await Promise.all(requests);
         if (!state.selectedServer || state.selectedServer.id !== serverId) {
             return;
         }
-        inviteCodeInput.value = invite.invite_code;
+        const ownerSections = [
+            serverManagementDialog.querySelector(".invite-management"),
+            serverManagementDialog.querySelector(".ownership-management"),
+            serverManagementDialog.querySelector(".channel-management")
+        ];
+        for (const section of ownerSections) {
+            section.hidden = !isOwner;
+        }
+        inviteCodeInput.value = isOwner ? invite.invite_code : "";
+        document.getElementById("leave-server").hidden = isOwner;
         renderServerMembers(members, state.selectedServer);
         renderManagedChannels(channels, serverId);
+        renderServerBans(bans, serverId);
         if (!serverManagementDialog.open) {
             serverManagementDialog.showModal();
         }
@@ -1047,28 +1943,108 @@ function renderServerMembers(members, server) {
         const row = document.createElement("div");
         row.className = "management-row";
         const name = document.createElement("span");
-        name.textContent = `${displayName(member.username, member.nickname)}${
-            member.id === server.owner_id ? " (owner)" : ""
-        }`;
+        const role = member.id === server.owner_id ? "owner" : member.role;
+        name.textContent = `${displayName(member.username, member.nickname)} (${role})`;
         row.append(name);
         if (member.id !== server.owner_id) {
-            const removeButton = document.createElement("button");
-            removeButton.type = "button";
-            removeButton.textContent = "Remove";
-            removeButton.addEventListener("click", () => {
-                void removeServerMember(server.id, member);
-            });
-            row.append(removeButton);
-
-            const option = document.createElement("option");
-            option.value = String(member.id);
-            option.textContent = member.username;
-            ownerSelect.append(option);
+            if (state.serverRole === "owner") {
+                const roleButton = document.createElement("button");
+                roleButton.type = "button";
+                roleButton.textContent =
+                    member.role === "moderator" ? "Make member" : "Make moderator";
+                roleButton.addEventListener("click", () => {
+                    void changeMemberRole(
+                        server.id,
+                        member,
+                        member.role === "moderator" ? "member" : "moderator"
+                    );
+                });
+                row.append(roleButton);
+                const option = document.createElement("option");
+                option.value = String(member.id);
+                option.textContent = member.username;
+                ownerSelect.append(option);
+            }
+            if (state.serverRole === "owner" ||
+                (state.serverRole === "moderator" && member.role !== "moderator")) {
+                const removeButton = document.createElement("button");
+                removeButton.type = "button";
+                removeButton.textContent = "Remove";
+                removeButton.addEventListener("click", () => {
+                    void removeServerMember(server.id, member);
+                });
+                const banButton = document.createElement("button");
+                banButton.type = "button";
+                banButton.textContent = "Ban";
+                banButton.addEventListener("click", () => {
+                    void banServerMember(server.id, member);
+                });
+                row.append(removeButton, banButton);
+            }
         }
         memberList.append(row);
     }
     document.getElementById("transfer-ownership").disabled =
         ownerSelect.options.length === 0;
+}
+
+function renderServerBans(bans, serverId) {
+    const list = document.getElementById("server-bans");
+    list.replaceChildren();
+    for (const banned of bans) {
+        const row = document.createElement("div");
+        row.className = "management-row";
+        const name = document.createElement("span");
+        name.textContent = banned.username;
+        const unban = document.createElement("button");
+        unban.type = "button";
+        unban.textContent = "Unban";
+        unban.addEventListener("click", () => {
+            void unbanServerMember(serverId, banned);
+        });
+        row.append(name, unban);
+        list.append(row);
+    }
+}
+
+async function changeMemberRole(serverId, member, role) {
+    try {
+        await apiRequest(`/servers/${serverId}/members/${member.id}/role`, {
+            method: "PUT",
+            body: JSON.stringify({ role })
+        });
+        await loadServerManagement();
+        memberMessage.textContent =
+            `${member.username} is now a ${role}.`;
+    } catch (error) {
+        memberMessage.textContent = error.message;
+    }
+}
+
+async function banServerMember(serverId, member) {
+    if (!window.confirm(`Ban ${member.username} from this server?`)) {
+        return;
+    }
+    try {
+        await authorizedFetch(`/servers/${serverId}/members/${member.id}/ban`, {
+            method: "POST"
+        });
+        await loadServerManagement();
+        moderationMessage.textContent = `${member.username} was banned.`;
+    } catch (error) {
+        moderationMessage.textContent = error.message;
+    }
+}
+
+async function unbanServerMember(serverId, member) {
+    try {
+        await authorizedFetch(`/servers/${serverId}/bans/${member.id}`, {
+            method: "DELETE"
+        });
+        await loadServerManagement();
+    } catch (error) {
+        moderationMessage.textContent = error.message;
+    }
 }
 
 function renderManagedChannels(channels, serverId) {
@@ -1078,15 +2054,39 @@ function renderManagedChannels(channels, serverId) {
         const row = document.createElement("div");
         row.className = "management-row";
         const name = document.createElement("span");
-        name.textContent = `# ${channel.name}`;
+        name.textContent =
+            `# ${channel.name}${channel.read_only ? " (read-only)" : ""}`;
+        const permissionsButton = document.createElement("button");
+        permissionsButton.type = "button";
+        permissionsButton.textContent =
+            channel.read_only ? "Allow messages" : "Make read-only";
+        permissionsButton.addEventListener("click", () => {
+            void setChannelReadOnly(serverId, channel, !channel.read_only);
+        });
         const deleteButton = document.createElement("button");
         deleteButton.type = "button";
         deleteButton.textContent = "Delete";
         deleteButton.addEventListener("click", () => {
             void deleteServerChannel(serverId, channel);
         });
-        row.append(name, deleteButton);
+        row.append(name, permissionsButton, deleteButton);
         channelList.append(row);
+    }
+}
+
+async function setChannelReadOnly(serverId, channel, readOnly) {
+    try {
+        await apiRequest(
+            `/servers/${serverId}/channels/${channel.id}/permissions`,
+            {
+                method: "PUT",
+                body: JSON.stringify({ read_only: readOnly })
+            }
+        );
+        await refreshChannels();
+        await loadServerManagement();
+    } catch (error) {
+        channelManagementMessage.textContent = error.message;
     }
 }
 
@@ -1164,6 +2164,24 @@ document.getElementById("transfer-ownership").addEventListener("click", async() 
     }
 });
 
+document.getElementById("leave-server").addEventListener("click", async() => {
+    if (!state.selectedServer || state.serverRole === "owner") {
+        return;
+    }
+    const server = state.selectedServer;
+    if (!window.confirm(`Leave ${server.name}? You will need an invite to rejoin.`)) {
+        return;
+    }
+    try {
+        await authorizedFetch(`/servers/${server.id}/leave`, { method: "DELETE" });
+        serverManagementDialog.close();
+        await refreshServers(server.id);
+        showNotice(`You left ${server.name}.`);
+    } catch (error) {
+        memberMessage.textContent = error.message;
+    }
+});
+
 const settingsDialog = document.getElementById("settings-dialog");
 const settingsForm = document.getElementById("settings-form");
 const profilePictureInput = document.getElementById("profile-picture");
@@ -1175,6 +2193,10 @@ let avatarReadVersion = 0;
 document.getElementById("open-settings").addEventListener("click", () => {
     settingsForm.elements.nickname.value = state.profile.nickname;
     settingsForm.elements.theme.value = state.profile.theme;
+    settingsForm.elements.font_color.value =
+        state.profile.font_color || defaultMessageFontColor(state.profile.theme);
+    settingsForm.elements.font_color.dataset.custom =
+        String(Boolean(state.profile.font_color));
     settingsForm.elements.message_density.value = state.profile.message_density;
     settingsForm.elements.accent_color.value = state.profile.accent_color;
     settingsForm.elements.highlight_tags.checked = state.profile.highlight_tags;
@@ -1188,6 +2210,91 @@ document.getElementById("open-settings").addEventListener("click", () => {
     renderAccountProfile();
     settingsDialog.showModal();
 });
+
+settingsForm.elements.theme.addEventListener("change", () => {
+    if (settingsForm.elements.font_color.dataset.custom !== "true") {
+        settingsForm.elements.font_color.value =
+            defaultMessageFontColor(settingsForm.elements.theme.value);
+    }
+});
+
+settingsForm.elements.font_color.addEventListener("input", () => {
+    settingsForm.elements.font_color.dataset.custom = "true";
+});
+
+document.getElementById("reset-font-color").addEventListener("click", () => {
+    settingsForm.elements.font_color.dataset.custom = "false";
+    settingsForm.elements.font_color.value =
+        defaultMessageFontColor(settingsForm.elements.theme.value);
+});
+
+document.getElementById("open-account-security").addEventListener("click", () => {
+    settingsDialog.close();
+    document.getElementById("account-security-dialog").showModal();
+    document.getElementById("password-change-message").textContent = "";
+    document.getElementById("delete-account-message").textContent = "";
+    document.getElementById("password-change-form").reset();
+    document.getElementById("delete-account-form").reset();
+});
+
+document.getElementById("password-change-form").addEventListener(
+    "submit",
+    async(event) => {
+        event.preventDefault();
+        const form = event.currentTarget;
+        const button = form.querySelector('button[type="submit"]');
+        const message = document.getElementById("password-change-message");
+        button.disabled = true;
+        message.textContent = "";
+        try {
+            await authorizedFetch("/me/password", {
+                method: "PATCH",
+                body: JSON.stringify({
+                    current_password: form.elements.current_password.value,
+                    new_password: form.elements.new_password.value
+                })
+            });
+            localStorage.removeItem(TOKEN_KEY);
+            localStorage.removeItem(USER_KEY);
+            window.location.replace("index.html");
+        } catch (error) {
+            message.textContent = error.message;
+        } finally {
+            button.disabled = false;
+        }
+    }
+);
+
+document.getElementById("delete-account-form").addEventListener(
+    "submit",
+    async(event) => {
+        event.preventDefault();
+        if (!window.confirm(
+            "Permanently delete your account, messages, and all servers you own?"
+        )) {
+            return;
+        }
+        const form = event.currentTarget;
+        const button = form.querySelector('button[type="submit"]');
+        const message = document.getElementById("delete-account-message");
+        button.disabled = true;
+        message.textContent = "";
+        try {
+            await authorizedFetch("/me", {
+                method: "DELETE",
+                body: JSON.stringify({ password: form.elements.password.value })
+            });
+            disconnectWebSocket();
+            localStorage.removeItem(TOKEN_KEY);
+            localStorage.removeItem(USER_KEY);
+            window.location.replace("index.html");
+        } catch (error) {
+            message.textContent = error.message;
+        } finally {
+            button.disabled = false;
+        }
+    }
+);
 
 profilePictureInput.addEventListener("change", () => {
     const file = profilePictureInput.files[0];
@@ -1273,6 +2380,9 @@ settingsForm.addEventListener("submit", async (event) => {
         const updates = {
             nickname: settingsForm.elements.nickname.value.trim(),
             theme: settingsForm.elements.theme.value,
+            font_color: settingsForm.elements.font_color.dataset.custom === "true" ?
+                settingsForm.elements.font_color.value :
+                null,
             accent_color: settingsForm.elements.accent_color.value,
             message_density: settingsForm.elements.message_density.value,
             highlight_tags: settingsForm.elements.highlight_tags.checked,
@@ -1312,3 +2422,35 @@ document.getElementById("logout-button").addEventListener("click", async() => {
     localStorage.removeItem(USER_KEY);
     window.location.replace("index.html");
 });
+
+window.addEventListener("focus", () => {
+    void refreshUnread();
+    void refreshDirectConversations();
+    void refreshActivity(false);
+});
+
+document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+        return;
+    }
+    if (state.selectedChannel && state.selectedServer) {
+        void authorizedFetch(
+            `/servers/${state.selectedServer.id}/channels/${state.selectedChannel.id}/read`,
+            { method: "POST" }
+        );
+    } else if (state.selectedConversation) {
+        void authorizedFetch(`/dms/${state.selectedConversation.id}/read`, {
+            method: "POST"
+        });
+    }
+    void refreshUnread();
+    void refreshActivity(false);
+});
+
+setInterval(() => {
+    void refreshUnread();
+    void refreshDirectConversations();
+    if (document.hidden) {
+        void refreshActivity();
+    }
+}, 15000);

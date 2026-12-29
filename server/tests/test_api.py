@@ -214,6 +214,7 @@ class ChatServerApiTests(unittest.TestCase):
                 "nickname": "",
                 "avatar_data": None,
                 "theme": "light",
+                "font_color": None,
                 "accent_color": "green",
                 "message_density": "comfortable",
                 "highlight_tags": True,
@@ -232,6 +233,7 @@ class ChatServerApiTests(unittest.TestCase):
                 "nickname": "  Zircon fan  ",
                 "avatar_data": avatar,
                 "theme": "abyss",
+                "font_color": "#aabbcc",
                 "accent_color": "violet",
                 "message_density": "compact",
                 "highlight_tags": False,
@@ -245,6 +247,7 @@ class ChatServerApiTests(unittest.TestCase):
                 "nickname": "Zircon fan",
                 "avatar_data": avatar,
                 "theme": "abyss",
+                "font_color": "#aabbcc",
                 "accent_color": "violet",
                 "message_density": "compact",
                 "highlight_tags": False,
@@ -284,6 +287,13 @@ class ChatServerApiTests(unittest.TestCase):
                 ).json(),
                 updated.json(),
             )
+            reset = restarted_client.patch(
+                "/api/me/settings",
+                headers=headers,
+                json={"font_color": None},
+            )
+            self.assertEqual(reset.status_code, 200, reset.text)
+            self.assertIsNone(reset.json()["font_color"])
 
     def test_user_profile_settings_reject_invalid_avatars_and_themes(self):
         token, _ = self.register("profile_user")
@@ -308,6 +318,13 @@ class ChatServerApiTests(unittest.TestCase):
             json={"accent_color": "ultraviolet"},
         )
         self.assertEqual(invalid_accent.status_code, 422)
+
+        invalid_font_color = self.client.patch(
+            "/api/me/settings",
+            headers=headers,
+            json={"font_color": "red; background:url(javascript:alert(1))"},
+        )
+        self.assertEqual(invalid_font_color.status_code, 422)
 
         invalid_density = self.client.patch(
             "/api/me/settings",
@@ -357,8 +374,8 @@ class ChatServerApiTests(unittest.TestCase):
                 client.get(
                     "/api/me/settings",
                     headers=self.auth(token),
-                ).json()["theme"],
-                "light",
+                ).json()["font_color"],
+                None,
             )
 
     def test_host_invite_and_join_chat_server(self):
@@ -1179,6 +1196,428 @@ class ChatServerApiTests(unittest.TestCase):
         for token in ("", "one.two.three", "not-a-token", None):
             with self.subTest(token=token):
                 self.assertIsNone(decode_access_token(token, "test-secret"))
+
+    def test_messages_can_be_replied_to_edited_reacted_to_and_pinned(self):
+        owner_token, owner = self.register("message_owner")
+        member_token, member = self.register("message_member")
+        self.app.state.database.update_setting("message_cooldown_seconds", 0)
+        server = self.client.post(
+            "/api/servers",
+            headers=self.auth(owner_token),
+            json={"name": "Message actions"},
+        ).json()
+        self.client.post(
+            "/api/servers/join",
+            headers=self.auth(member_token),
+            json={"invite_code": server["invite_code"]},
+        )
+        channel = self.client.get(
+            f"/api/servers/{server['id']}/channels",
+            headers=self.auth(owner_token),
+        ).json()[0]
+        websocket_url = (
+            f"/api/servers/{server['id']}/channels/{channel['id']}/ws"
+        )
+
+        with self.client.websocket_connect(websocket_url) as websocket:
+            websocket.send_json(
+                {"type": "authenticate", "token": owner_token}
+            )
+            self.assertEqual(websocket.receive_json()["type"], "ready")
+            websocket.send_json({"content": "Original message"})
+            original = websocket.receive_json()["message"]
+            websocket.send_json(
+                {"content": "A reply", "reply_to_id": original["id"]}
+            )
+            reply = websocket.receive_json()["message"]
+
+        messages = self.client.get(
+            f"/api/servers/{server['id']}/channels/{channel['id']}/messages",
+            headers=self.auth(owner_token),
+        ).json()
+        self.assertEqual(messages[1]["reply_to_id"], original["id"])
+        self.assertEqual(messages[1]["reply_content"], "Original message")
+
+        edited = self.client.patch(
+            f"/api/servers/{server['id']}/channels/{channel['id']}/messages/{original['id']}",
+            headers=self.auth(owner_token),
+            json={"content": "Edited message"},
+        )
+        self.assertEqual(edited.status_code, 200, edited.text)
+        self.assertEqual(edited.json()["content"], "Edited message")
+        self.assertIsNotNone(edited.json()["edited_at"])
+
+        reaction = self.client.post(
+            f"/api/servers/{server['id']}/channels/{channel['id']}/messages/{original['id']}/reactions",
+            headers=self.auth(member_token),
+            json={"emoji": "👍"},
+        )
+        self.assertEqual(reaction.status_code, 200, reaction.text)
+        self.assertEqual(
+            reaction.json()["reactions"],
+            [{"emoji": "👍", "count": 1, "reacted": True}],
+        )
+        forbidden_delete = self.client.delete(
+                f"/api/servers/{server['id']}/channels/{channel['id']}/messages/{reply['id']}",
+                headers=self.auth(member_token),
+            )
+        self.assertEqual(forbidden_delete.status_code, 403)
+        self.assertEqual(
+            self.client.delete(
+                f"/api/servers/{server['id']}/channels/{channel['id']}/messages/{reply['id']}",
+                headers=self.auth(owner_token),
+            ).status_code,
+            204,
+        )
+        denied_pin = self.client.post(
+            f"/api/servers/{server['id']}/channels/{channel['id']}/messages/{original['id']}/pin",
+            headers=self.auth(member_token),
+        )
+        self.assertEqual(denied_pin.status_code, 403)
+        pinned = self.client.post(
+            f"/api/servers/{server['id']}/channels/{channel['id']}/messages/{original['id']}/pin",
+            headers=self.auth(owner_token),
+        )
+        self.assertEqual(pinned.status_code, 200, pinned.text)
+        self.assertIsNotNone(pinned.json()["pinned_at"])
+        self.assertEqual(
+            len(
+                self.client.get(
+                    f"/api/servers/{server['id']}/channels/{channel['id']}/pins",
+                    headers=self.auth(owner_token),
+                ).json()
+            ),
+            1,
+        )
+
+    def test_unread_counts_clear_when_channel_is_marked_read(self):
+        owner_token, _ = self.register("unread_owner")
+        member_token, _ = self.register("unread_member")
+        server = self.client.post(
+            "/api/servers",
+            headers=self.auth(owner_token),
+            json={"name": "Unread"},
+        ).json()
+        self.client.post(
+            "/api/servers/join",
+            headers=self.auth(member_token),
+            json={"invite_code": server["invite_code"]},
+        )
+        channel = self.client.get(
+            f"/api/servers/{server['id']}/channels",
+            headers=self.auth(owner_token),
+        ).json()[0]
+        self.app.state.database.update_setting("message_cooldown_seconds", 0)
+        self.app.state.database.create_message(
+            channel["id"], self.client.get(
+                "/api/me", headers=self.auth(owner_token)
+            ).json()["id"], "Unread message"
+        )
+        unread = self.client.get("/api/unread", headers=self.auth(member_token)).json()
+        self.assertEqual(unread["channels"][str(channel["id"])], 1)
+        activity = self.client.get(
+            "/api/activity", headers=self.auth(member_token)
+        ).json()
+        self.assertEqual(activity[0]["content"], "Unread message")
+        marked = self.client.post(
+            f"/api/servers/{server['id']}/channels/{channel['id']}/read",
+            headers=self.auth(member_token),
+        )
+        self.assertEqual(marked.status_code, 204)
+        unread = self.client.get("/api/unread", headers=self.auth(member_token)).json()
+        self.assertEqual(unread["channels"][str(channel["id"])], 0)
+
+    def test_password_change_and_account_deletion_are_self_service(self):
+        token, user = self.register("self_service")
+        second_token = self.client.post(
+            "/api/auth/login",
+            json={"username": user["username"], "password": "secure-passphrase"},
+        ).json()["access_token"]
+        changed = self.client.patch(
+            "/api/me/password",
+            headers=self.auth(token),
+            json={
+                "current_password": "secure-passphrase",
+                "new_password": "new-secure-passphrase",
+            },
+        )
+        self.assertEqual(changed.status_code, 204)
+        self.assertEqual(
+            self.client.get("/api/me", headers=self.auth(token)).status_code, 401
+        )
+        self.assertEqual(
+            self.client.get("/api/me", headers=self.auth(second_token)).status_code,
+            401,
+        )
+        login = self.client.post(
+            "/api/auth/login",
+            json={
+                "username": user["username"],
+                "password": "new-secure-passphrase",
+            },
+        )
+        self.assertEqual(login.status_code, 200)
+        new_token = login.json()["access_token"]
+        wrong_password = self.client.request(
+            "DELETE",
+            "/api/me",
+            headers=self.auth(new_token),
+            json={"password": "not-the-password"},
+        )
+        self.assertEqual(wrong_password.status_code, 401)
+        deleted = self.client.request(
+            "DELETE",
+            "/api/me",
+            headers=self.auth(new_token),
+            json={"password": "new-secure-passphrase"},
+        )
+        self.assertEqual(deleted.status_code, 204)
+        self.assertEqual(
+            self.client.get("/api/me", headers=self.auth(new_token)).status_code,
+            401,
+        )
+
+    def test_account_deletion_notifies_connected_clients_after_reindexing(self):
+        deleted_token, _ = self.register("deleting_account")
+        connected_token, _ = self.register("connected_user")
+        self.client.post(
+            "/api/servers",
+            headers=self.auth(deleted_token),
+            json={"name": "Deleted server"},
+        )
+        server = self.client.post(
+            "/api/servers",
+            headers=self.auth(connected_token),
+            json={"name": "Connected server"},
+        ).json()
+        channel = self.client.get(
+            f"/api/servers/{server['id']}/channels",
+            headers=self.auth(connected_token),
+        ).json()[0]
+
+        with self.client.websocket_connect(
+            f"/api/servers/{server['id']}/channels/{channel['id']}/ws"
+        ) as websocket:
+            websocket.send_json({"type": "authenticate", "token": connected_token})
+            self.assertEqual(websocket.receive_json()["type"], "ready")
+            deleted = self.client.request(
+                "DELETE",
+                "/api/me",
+                headers=self.auth(deleted_token),
+                json={"password": "secure-passphrase"},
+            )
+            self.assertEqual(deleted.status_code, 204)
+            with self.app.state.database.connect() as connection:
+                self.assertEqual(
+                    connection.execute(
+                        "SELECT id FROM chat_servers WHERE name = ?",
+                        ("Connected server",),
+                    ).fetchone()["id"],
+                    1,
+                )
+                self.assertEqual(
+                    connection.execute(
+                        "SELECT id FROM channels WHERE server_id = 1"
+                    ).fetchone()["id"],
+                    1,
+                )
+            self.assertEqual(
+                websocket.receive_json()["type"], "server_state_changed"
+            )
+
+    def test_server_moderators_can_ban_and_unban_members(self):
+        owner_token, owner = self.register("moderation_owner")
+        moderator_token, moderator = self.register("moderation_mod")
+        member_token, member = self.register("moderated_member")
+        server = self.client.post(
+            "/api/servers",
+            headers=self.auth(owner_token),
+            json={"name": "Moderation"},
+        ).json()
+        for token in (moderator_token, member_token):
+            self.client.post(
+                "/api/servers/join",
+                headers=self.auth(token),
+                json={"invite_code": server["invite_code"]},
+            )
+        promoted = self.client.put(
+            f"/api/servers/{server['id']}/members/{moderator['id']}/role",
+            headers=self.auth(owner_token),
+            json={"role": "moderator"},
+        )
+        self.assertEqual(promoted.status_code, 200, promoted.text)
+        self.assertEqual(
+            self.client.get(
+                f"/api/servers/{server['id']}/role",
+                headers=self.auth(moderator_token),
+            ).json()["role"],
+            "moderator",
+        )
+        banned = self.client.post(
+            f"/api/servers/{server['id']}/members/{member['id']}/ban",
+            headers=self.auth(moderator_token),
+        )
+        self.assertEqual(banned.status_code, 204)
+        rejoin = self.client.post(
+            "/api/servers/join",
+            headers=self.auth(member_token),
+            json={"invite_code": server["invite_code"]},
+        )
+        self.assertEqual(rejoin.status_code, 403)
+        unbanned = self.client.delete(
+            f"/api/servers/{server['id']}/bans/{member['id']}",
+            headers=self.auth(owner_token),
+        )
+        self.assertEqual(unbanned.status_code, 204)
+        self.assertEqual(
+            self.client.post(
+                "/api/servers/join",
+                headers=self.auth(member_token),
+                json={"invite_code": server["invite_code"]},
+            ).status_code,
+            200,
+        )
+
+    def test_channel_read_only_permission_blocks_member_messages(self):
+        owner_token, _ = self.register("read_only_owner")
+        member_token, _ = self.register("read_only_member")
+        server = self.client.post(
+            "/api/servers",
+            headers=self.auth(owner_token),
+            json={"name": "Read only"},
+        ).json()
+        self.client.post(
+            "/api/servers/join",
+            headers=self.auth(member_token),
+            json={"invite_code": server["invite_code"]},
+        )
+        channel = self.client.get(
+            f"/api/servers/{server['id']}/channels",
+            headers=self.auth(owner_token),
+        ).json()[0]
+        updated = self.client.put(
+            f"/api/servers/{server['id']}/channels/{channel['id']}/permissions",
+            headers=self.auth(owner_token),
+            json={"read_only": True},
+        )
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertTrue(updated.json()["read_only"])
+
+        with self.client.websocket_connect(
+            f"/api/servers/{server['id']}/channels/{channel['id']}/ws"
+        ) as websocket:
+            websocket.send_json(
+                {"type": "authenticate", "token": member_token}
+            )
+            self.assertEqual(websocket.receive_json()["type"], "ready")
+            websocket.send_json({"content": "This should be rejected"})
+            self.assertIn("read-only", websocket.receive_json()["detail"])
+
+        history = self.client.get(
+            f"/api/servers/{server['id']}/channels/{channel['id']}/messages",
+            headers=self.auth(owner_token),
+        )
+        self.assertEqual(history.json(), [])
+
+    def test_member_can_leave_server_but_owner_must_transfer(self):
+        owner_token, _ = self.register("leave_owner")
+        member_token, _ = self.register("leave_member")
+        server = self.client.post(
+            "/api/servers",
+            headers=self.auth(owner_token),
+            json={"name": "Leaving"},
+        ).json()
+        self.client.post(
+            "/api/servers/join",
+            headers=self.auth(member_token),
+            json={"invite_code": server["invite_code"]},
+        )
+        owner_leave = self.client.delete(
+            f"/api/servers/{server['id']}/leave",
+            headers=self.auth(owner_token),
+        )
+        self.assertEqual(owner_leave.status_code, 409)
+        member_leave = self.client.delete(
+            f"/api/servers/{server['id']}/leave",
+            headers=self.auth(member_token),
+        )
+        self.assertEqual(member_leave.status_code, 204)
+        self.assertEqual(
+            self.client.get(
+                f"/api/servers/{server['id']}/channels",
+                headers=self.auth(member_token),
+            ).status_code,
+            404,
+        )
+
+    def test_direct_messages_are_live_and_update_unread_counts(self):
+        first_token, first_user = self.register("direct_first")
+        second_token, second_user = self.register("direct_second")
+        conversation = self.client.post(
+            "/api/dms",
+            headers=self.auth(first_token),
+            json={"username": second_user["username"]},
+        )
+        self.assertEqual(conversation.status_code, 201, conversation.text)
+        conversation_id = conversation.json()["id"]
+        self.assertEqual(
+            self.client.post(
+                "/api/dms",
+                headers=self.auth(second_token),
+                json={"username": first_user["username"]},
+            ).json()["id"],
+            conversation_id,
+        )
+
+        with self.client.websocket_connect(
+            f"/api/dms/{conversation_id}/ws"
+        ) as websocket:
+            websocket.send_json(
+                {"type": "authenticate", "token": first_token}
+            )
+            self.assertEqual(websocket.receive_json()["type"], "direct_ready")
+            websocket.send_json({"content": "Hello directly"})
+            message = websocket.receive_json()["message"]
+            self.assertEqual(message["content"], "Hello directly")
+
+        history = self.client.get(
+            f"/api/dms/{conversation_id}/messages",
+            headers=self.auth(second_token),
+        )
+        self.assertEqual(history.status_code, 200)
+        self.assertEqual(history.json()[0]["content"], "Hello directly")
+        unread = self.client.get(
+            "/api/unread", headers=self.auth(second_token)
+        ).json()
+        self.assertEqual(unread["direct_messages"][str(conversation_id)], 1)
+        self.assertEqual(
+            self.client.post(
+                f"/api/dms/{conversation_id}/read",
+                headers=self.auth(second_token),
+            ).status_code,
+            204,
+        )
+        unread = self.client.get(
+            "/api/unread", headers=self.auth(second_token)
+        ).json()
+        self.assertEqual(unread["direct_messages"][str(conversation_id)], 0)
+
+    def test_console_can_reset_password_and_revoke_old_tokens(self):
+        token, user = self.register("reset_user")
+        console, output = self.operations_console()
+        console.onecmd('resetpassword reset_user "new-console-password"')
+        self.assertIn("Password reset", output.getvalue())
+        self.assertEqual(
+            self.client.get("/api/me", headers=self.auth(token)).status_code, 401
+        )
+        login = self.client.post(
+            "/api/auth/login",
+            json={
+                "username": user["username"],
+                "password": "new-console-password",
+            },
+        )
+        self.assertEqual(login.status_code, 200)
 
 
 if __name__ == "__main__":
