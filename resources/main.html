@@ -44,7 +44,10 @@
                     <h2 id="channel-heading">Welcome to Zircon</h2>
                     <p id="connection-status" role="status">Connecting to your server...</p>
                 </div>
-                <button class="secondary-button" id="show-pins" type="button" hidden>Pins</button>
+                <button class="secondary-button pins-button" id="show-pins" type="button" aria-label="Show pinned messages" hidden>
+                    <span aria-hidden="true">📌</span>
+                    <span>Pins</span>
+                </button>
                 <p class="chat-notice" id="chat-notice" role="status" aria-live="polite"></p>
             </header>
             <form class="message-search" id="message-search-form">
@@ -236,6 +239,17 @@
                         <label for="profile-font-color">Message text color</label>
                         <input id="profile-font-color" name="font_color" type="color" value="#20352e">
                         <button class="secondary-button" id="reset-font-color" type="button">Use theme default</button>
+                    </div>
+                    <div class="settings-field">
+                        <label for="profile-background-color">Background color</label>
+                        <input id="profile-background-color" name="background_color" type="color" value="#edf2ef">
+                        <button class="secondary-button" id="reset-background-color" type="button">Use theme default</button>
+                    </div>
+                    <div class="settings-field">
+                        <label for="profile-background-image">Background image</label>
+                        <input id="profile-background-image" name="background_image" type="file" accept="image/png,image/jpeg,image/webp,image/gif">
+                        <span class="setting-hint">PNG, JPEG, WebP, or GIF; up to 256 KB.</span>
+                        <button class="secondary-button" id="clear-background-image" type="button">Remove image</button>
                     </div>
                 </div>
                 <fieldset class="accent-picker">

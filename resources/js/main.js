@@ -74,6 +74,8 @@ const state = {
         avatar_data: null,
         theme: "light",
         font_color: null,
+        background_color: null,
+        background_image_data: null,
         accent_color: "green",
         message_density: "comfortable",
         highlight_tags: true,
@@ -320,6 +322,24 @@ function applyTheme() {
     document.body.dataset.theme = state.profile.theme;
     document.body.dataset.accent = state.profile.accent_color;
     document.body.dataset.messageDensity = state.profile.message_density;
+    if (state.profile.background_image_data) {
+        document.body.style.setProperty(
+            "--app-background-image",
+            `url("${state.profile.background_image_data}")`
+        );
+        document.body.style.setProperty("--app-background-size", "cover");
+    } else {
+        document.body.style.removeProperty("--app-background-image");
+        document.body.style.removeProperty("--app-background-size");
+    }
+    if (state.profile.background_color) {
+        document.body.style.setProperty(
+            "--app-bg",
+            state.profile.background_color
+        );
+    } else {
+        document.body.style.removeProperty("--app-bg");
+    }
     if (state.profile.font_color) {
         document.body.style.setProperty(
             "--message-text-color",
@@ -336,6 +356,14 @@ function defaultMessageFontColor(theme) {
         dark: "#dfe8ee",
         abyss: "#dbeaff"
     }[theme] || "#20352e";
+}
+
+function defaultBackgroundColor(theme) {
+    return {
+        light: "#edf2ef",
+        dark: "#111820",
+        abyss: "#071629"
+    }[theme] || "#edf2ef";
 }
 
 function renderServers() {
@@ -2185,10 +2213,14 @@ document.getElementById("leave-server").addEventListener("click", async() => {
 const settingsDialog = document.getElementById("settings-dialog");
 const settingsForm = document.getElementById("settings-form");
 const profilePictureInput = document.getElementById("profile-picture");
+const backgroundImageInput = document.getElementById("profile-background-image");
 const settingsMessage = document.getElementById("settings-message");
 let pendingAvatarData;
 let avatarReadPending = false;
 let avatarReadVersion = 0;
+let pendingBackgroundImageData;
+let backgroundImageReadPending = false;
+let backgroundImageReadVersion = 0;
 
 document.getElementById("open-settings").addEventListener("click", () => {
     settingsForm.elements.nickname.value = state.profile.nickname;
@@ -2197,6 +2229,14 @@ document.getElementById("open-settings").addEventListener("click", () => {
         state.profile.font_color || defaultMessageFontColor(state.profile.theme);
     settingsForm.elements.font_color.dataset.custom =
         String(Boolean(state.profile.font_color));
+    settingsForm.elements.background_color.value =
+        state.profile.background_color || defaultBackgroundColor(state.profile.theme);
+    settingsForm.elements.background_color.dataset.custom =
+        String(Boolean(state.profile.background_color));
+    backgroundImageInput.value = "";
+    pendingBackgroundImageData = undefined;
+    backgroundImageReadPending = false;
+    backgroundImageReadVersion++;
     settingsForm.elements.message_density.value = state.profile.message_density;
     settingsForm.elements.accent_color.value = state.profile.accent_color;
     settingsForm.elements.highlight_tags.checked = state.profile.highlight_tags;
@@ -2216,6 +2256,10 @@ settingsForm.elements.theme.addEventListener("change", () => {
         settingsForm.elements.font_color.value =
             defaultMessageFontColor(settingsForm.elements.theme.value);
     }
+    if (settingsForm.elements.background_color.dataset.custom !== "true") {
+        settingsForm.elements.background_color.value =
+            defaultBackgroundColor(settingsForm.elements.theme.value);
+    }
 });
 
 settingsForm.elements.font_color.addEventListener("input", () => {
@@ -2226,6 +2270,60 @@ document.getElementById("reset-font-color").addEventListener("click", () => {
     settingsForm.elements.font_color.dataset.custom = "false";
     settingsForm.elements.font_color.value =
         defaultMessageFontColor(settingsForm.elements.theme.value);
+});
+
+settingsForm.elements.background_color.addEventListener("input", () => {
+    settingsForm.elements.background_color.dataset.custom = "true";
+});
+
+backgroundImageInput.addEventListener("change", () => {
+    const file = backgroundImageInput.files[0];
+    if (!file) {
+        return;
+    }
+    const readVersion = ++backgroundImageReadVersion;
+    const allowedTypes = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+    if (!allowedTypes.includes(file.type) || file.size > 256 * 1024) {
+        settingsMessage.textContent =
+            "Choose a PNG, JPEG, WebP, or GIF background smaller than 256 KB.";
+        backgroundImageInput.value = "";
+        pendingBackgroundImageData = undefined;
+        backgroundImageReadPending = false;
+        return;
+    }
+    backgroundImageReadPending = true;
+    const reader = new FileReader();
+    reader.addEventListener("load", () => {
+        if (readVersion !== backgroundImageReadVersion) {
+            return;
+        }
+        pendingBackgroundImageData = reader.result;
+        backgroundImageReadPending = false;
+        settingsMessage.textContent = "Background image ready to save.";
+    });
+    reader.addEventListener("error", () => {
+        if (readVersion !== backgroundImageReadVersion) {
+            return;
+        }
+        pendingBackgroundImageData = undefined;
+        backgroundImageReadPending = false;
+        settingsMessage.textContent = "Could not read the selected background image.";
+    });
+    reader.readAsDataURL(file);
+});
+
+document.getElementById("clear-background-image").addEventListener("click", () => {
+    backgroundImageInput.value = "";
+    pendingBackgroundImageData = null;
+    backgroundImageReadPending = false;
+    backgroundImageReadVersion++;
+    settingsMessage.textContent = "Background image will be removed when saved.";
+});
+
+document.getElementById("reset-background-color").addEventListener("click", () => {
+    settingsForm.elements.background_color.dataset.custom = "false";
+    settingsForm.elements.background_color.value =
+        defaultBackgroundColor(settingsForm.elements.theme.value);
 });
 
 document.getElementById("open-account-security").addEventListener("click", () => {
@@ -2366,6 +2464,9 @@ settingsForm.addEventListener("submit", async (event) => {
         if (avatarReadPending) {
             throw new Error("Wait for the profile picture to finish loading.");
         }
+        if (backgroundImageReadPending) {
+            throw new Error("Wait for the background image to finish loading.");
+        }
         if (notificationsEnabled) {
             if (typeof Notification === "undefined") {
                 throw new Error("Desktop notifications are not supported here.");
@@ -2383,6 +2484,10 @@ settingsForm.addEventListener("submit", async (event) => {
             font_color: settingsForm.elements.font_color.dataset.custom === "true" ?
                 settingsForm.elements.font_color.value :
                 null,
+            background_color:
+                settingsForm.elements.background_color.dataset.custom === "true" ?
+                    settingsForm.elements.background_color.value :
+                    null,
             accent_color: settingsForm.elements.accent_color.value,
             message_density: settingsForm.elements.message_density.value,
             highlight_tags: settingsForm.elements.highlight_tags.checked,
@@ -2390,6 +2495,9 @@ settingsForm.addEventListener("submit", async (event) => {
         };
         if (pendingAvatarData !== undefined) {
             updates.avatar_data = pendingAvatarData;
+        }
+        if (pendingBackgroundImageData !== undefined) {
+            updates.background_image_data = pendingBackgroundImageData;
         }
         state.profile = await apiRequest("/me/settings", {
             method: "PATCH",

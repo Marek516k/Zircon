@@ -44,6 +44,8 @@ class Database:
                     avatar_data TEXT,
                     theme TEXT NOT NULL DEFAULT 'light',
                     font_color TEXT,
+                    background_color TEXT,
+                    background_image_data TEXT,
                     accent_color TEXT NOT NULL DEFAULT 'green',
                     message_density TEXT NOT NULL DEFAULT 'comfortable',
                     highlight_tags INTEGER NOT NULL DEFAULT 1,
@@ -176,6 +178,8 @@ class Database:
                 "avatar_data": "TEXT",
                 "theme": "TEXT NOT NULL DEFAULT 'light'",
                 "font_color": "TEXT",
+                "background_color": "TEXT",
+                "background_image_data": "TEXT",
                 "accent_color": "TEXT NOT NULL DEFAULT 'green'",
                 "message_density": "TEXT NOT NULL DEFAULT 'comfortable'",
                 "highlight_tags": "INTEGER NOT NULL DEFAULT 1",
@@ -398,7 +402,7 @@ class Database:
             row = connection.execute(
                 """
                 SELECT nickname, avatar_data, theme, font_color, accent_color,
-                       message_density,
+                       background_color, background_image_data, message_density,
                        highlight_tags,
                        notifications_enabled
                 FROM users WHERE id = ?
@@ -412,6 +416,8 @@ class Database:
             "avatar_data": row["avatar_data"],
             "theme": row["theme"],
             "font_color": row["font_color"],
+            "background_color": row["background_color"],
+            "background_image_data": row["background_image_data"],
             "accent_color": row["accent_color"],
             "message_density": row["message_density"],
             "highlight_tags": bool(row["highlight_tags"]),
@@ -424,6 +430,8 @@ class Database:
             "avatar_data": "avatar_data",
             "theme": "theme",
             "font_color": "font_color",
+            "background_color": "background_color",
+            "background_image_data": "background_image_data",
             "accent_color": "accent_color",
             "message_density": "message_density",
             "highlight_tags": "highlight_tags",

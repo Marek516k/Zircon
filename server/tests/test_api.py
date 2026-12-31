@@ -215,6 +215,8 @@ class ChatServerApiTests(unittest.TestCase):
                 "avatar_data": None,
                 "theme": "light",
                 "font_color": None,
+                "background_color": None,
+                "background_image_data": None,
                 "accent_color": "green",
                 "message_density": "comfortable",
                 "highlight_tags": True,
@@ -234,6 +236,8 @@ class ChatServerApiTests(unittest.TestCase):
                 "avatar_data": avatar,
                 "theme": "abyss",
                 "font_color": "#aabbcc",
+                "background_color": "#123456",
+                "background_image_data": avatar,
                 "accent_color": "violet",
                 "message_density": "compact",
                 "highlight_tags": False,
@@ -248,6 +252,8 @@ class ChatServerApiTests(unittest.TestCase):
                 "avatar_data": avatar,
                 "theme": "abyss",
                 "font_color": "#aabbcc",
+                "background_color": "#123456",
+                "background_image_data": avatar,
                 "accent_color": "violet",
                 "message_density": "compact",
                 "highlight_tags": False,
@@ -304,6 +310,13 @@ class ChatServerApiTests(unittest.TestCase):
             json={"avatar_data": "data:image/svg+xml;base64,PHN2Zy8+"},
         )
         self.assertEqual(invalid_avatar.status_code, 422)
+
+        invalid_background = self.client.patch(
+            "/api/me/settings",
+            headers=headers,
+            json={"background_image_data": "data:image/svg+xml;base64,PHN2Zy8+"},
+        )
+        self.assertEqual(invalid_background.status_code, 422)
 
         invalid_theme = self.client.patch(
             "/api/me/settings",

@@ -94,6 +94,12 @@ class UserProfileInput(BaseModel):
     avatar_data: str | None = Field(default=None, max_length=350_000)
     theme: Literal["light", "dark", "abyss"] | None = None
     font_color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+    background_color: str | None = Field(
+        default=None, pattern=r"^#[0-9A-Fa-f]{6}$"
+    )
+    background_image_data: str | None = Field(
+        default=None, max_length=350_000
+    )
     accent_color: Literal[
         "green", "blue", "violet", "rose", "amber", "cyan", "coral", "lime"
     ] | None = None
@@ -576,6 +582,41 @@ def create_app(
                     raise HTTPException(
                         status_code=422,
                         detail="Choose a valid image smaller than 256 KB.",
+                    )
+        if "background_image_data" in updates:
+            background_image_data = updates["background_image_data"]
+            if background_image_data is not None:
+                match = re.fullmatch(
+                    r"data:(image/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]*={0,2})",
+                    background_image_data,
+                )
+                if match is None:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Background images must be PNG, JPEG, WebP, or GIF images.",
+                    )
+                try:
+                    image_bytes = base64.b64decode(match.group(2), validate=True)
+                except ValueError as error:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="The background image is not valid base64.",
+                    ) from error
+                signatures = {
+                    "image/png": lambda data: data.startswith(b"\x89PNG\r\n\x1a\n"),
+                    "image/jpeg": lambda data: data.startswith(b"\xff\xd8\xff"),
+                    "image/webp": lambda data: (
+                        len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WEBP"
+                    ),
+                    "image/gif": lambda data: data.startswith((b"GIF87a", b"GIF89a")),
+                }
+                if (
+                    len(image_bytes) > 256 * 1024
+                    or not signatures[match.group(1)](image_bytes)
+                ):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Choose a valid background image smaller than 256 KB.",
                     )
         return database.update_user_profile(user["id"], updates)
 
