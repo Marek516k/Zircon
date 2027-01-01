@@ -36,6 +36,10 @@ def _configure_frozen_data() -> None:
                 file.write(secrets.token_urlsafe(48))
         except FileExistsError:
             pass
+        try:
+            key_file.chmod(0o600)
+        except OSError:
+            pass
         os.environ["ZIRCON_SECRET_KEY"] = key_file.read_text(encoding="utf-8").strip()
     print(f"Persistent data directory: {data_directory}")
 

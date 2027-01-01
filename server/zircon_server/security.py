@@ -2,11 +2,35 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import secrets
 import time
 
-PASSWORD_ITERATIONS = 310_000
-TOKEN_LIFETIME_SECONDS = 7 * 24 * 60 * 60
+
+def _environment_integer(name: str, default: int, minimum: int, maximum: int) -> int:
+    raw_value = os.environ.get(name)
+    if raw_value is None:
+        return default
+    try:
+        value = int(raw_value)
+    except ValueError as error:
+        raise RuntimeError(f"{name} must be an integer.") from error
+    if value < minimum or value > maximum:
+        raise RuntimeError(
+            f"{name} must be between {minimum} and {maximum}."
+        )
+    return value
+
+
+PASSWORD_ITERATIONS = _environment_integer(
+    "ZIRCON_PASSWORD_ITERATIONS", 600_000, 310_000, 2_000_000
+)
+TOKEN_LIFETIME_SECONDS = _environment_integer(
+    "ZIRCON_TOKEN_LIFETIME_SECONDS",
+    7 * 24 * 60 * 60,
+    60,
+    30 * 24 * 60 * 60,
+)
 
 def hash_password(password: str) -> str:
     salt = secrets.token_bytes(16)
@@ -46,6 +70,12 @@ def create_access_token(
     ).digest()
     encoded_signature = base64.urlsafe_b64encode(signature).rstrip(b"=").decode("ascii")
     return f"{encoded_payload}.{encoded_signature}"
+
+def create_refresh_token(user_id: int, secret_key: str) -> tuple[str, str]:
+    token = secrets.token_urlsafe(48)
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    del user_id, secret_key
+    return token, token_hash
 
 def decode_access_token_claims(
     token: str, secret_key: str

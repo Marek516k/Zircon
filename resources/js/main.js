@@ -8,6 +8,9 @@ if (typeof NL_PORT !== "undefined" && typeof NL_TOKEN !== "undefined") {
 const API_URL_KEY = "zircon.apiUrl";
 const TOKEN_KEY = "zircon.accessToken";
 const USER_KEY = "zircon.user";
+const E2EE_DEVICE_ID_KEY = "zircon.e2ee.deviceId";
+const E2EE_DEVICE_PRIVATE_KEY = "zircon.e2ee.devicePrivateKey";
+const E2EE_DEVICE_PUBLIC_KEY = "zircon.e2ee.devicePublicKey";
 const savedApiUrl = localStorage.getItem(API_URL_KEY) || "";
 let apiUrl = "";
 try {
@@ -19,7 +22,7 @@ try {
         localStorage.removeItem(USER_KEY);
     }
 }
-const accessToken = localStorage.getItem(TOKEN_KEY);
+let accessToken = localStorage.getItem(TOKEN_KEY);
 const serverList = document.getElementById("server-list");
 const channelList = document.getElementById("channel-list");
 const serverName = document.getElementById("server-name");
@@ -50,6 +53,8 @@ const replyPreviewText = document.getElementById("reply-preview-text");
 const noticeTimer = { id: null };
 const state = {
     user: null,
+    e2eePrivateKey: null,
+    e2eeResourceKeys: new Map(),
     servers: [],
     channels: [],
     directConversations: [],
@@ -115,6 +120,7 @@ async function authorizedFetch(path, options = {}) {
     try {
         response = await fetch(`${apiUrl}/api${path}`, {
             ...options,
+            credentials: "include",
             headers: {
                 Authorization: `Bearer ${accessToken}`,
                 ...(options.body && !(options.body instanceof FormData) ?
@@ -128,6 +134,20 @@ async function authorizedFetch(path, options = {}) {
     }
 
     if (response.status === 401) {
+        try {
+            const refreshResponse = await fetch(`${apiUrl}/api/auth/refresh`, {
+                method: "POST",
+                credentials: "include"
+            });
+            if (refreshResponse.ok) {
+                const refreshed = await refreshResponse.json();
+                localStorage.setItem(TOKEN_KEY, refreshed.access_token);
+                accessToken = refreshed.access_token;
+                return authorizedFetch(path, options);
+            }
+        } catch (error) {
+            console.error("Could not refresh the Zircon session.", error);
+        }
         localStorage.removeItem(TOKEN_KEY);
         localStorage.removeItem(USER_KEY);
         window.location.replace("index.html");
@@ -160,8 +180,181 @@ async function apiRequest(path, options = {}) {
     return data;
 }
 
+async function ensureE2EEKey() {
+    const existing = await apiRequest("/e2ee/me");
+    if (existing && existing.public_key) {
+        const recoveryPhrase = window.prompt(
+            "Enter your Zircon recovery phrase to unlock encrypted messages:"
+        );
+        if (!recoveryPhrase) {
+            throw new Error("Your recovery phrase is required to open encrypted messages.");
+        }
+        state.e2eePrivateKey = await e2eeUnlockAccountKey(
+            existing.private_key_envelope,
+            recoveryPhrase,
+            existing.salt
+        );
+        return;
+    }
+
+    const recoveryPhrase = e2eeGenerateRecoveryPhrase();
+    const accountKey = await e2eeCreateAccountKey(recoveryPhrase);
+    await apiRequest("/e2ee/me", {
+        method: "PUT",
+        body: JSON.stringify(accountKey)
+    });
+    window.alert(
+        "Save this recovery phrase securely. It is the only way to recover encrypted messages:\n\n" +
+        recoveryPhrase
+    );
+    const saved = await apiRequest("/e2ee/me");
+    state.e2eePrivateKey = await e2eeUnlockAccountKey(
+        saved.private_key_envelope,
+        recoveryPhrase,
+        saved.salt
+    );
+}
+
+async function ensureE2EEDevice() {
+    let deviceId = localStorage.getItem(E2EE_DEVICE_ID_KEY);
+    let devicePrivateKeyJson = localStorage.getItem(E2EE_DEVICE_PRIVATE_KEY);
+    let publicKey = localStorage.getItem(E2EE_DEVICE_PUBLIC_KEY);
+    if (!deviceId) {
+        deviceId = crypto.randomUUID();
+        localStorage.setItem(E2EE_DEVICE_ID_KEY, deviceId);
+    }
+    let deviceKeyPair;
+    if (devicePrivateKeyJson) {
+        const privateKey = await e2eeImportPrivateDeviceKey(devicePrivateKeyJson);
+        deviceKeyPair = { privateKey };
+    } else {
+        deviceKeyPair = await e2eeCreateDeviceKeyPair();
+        devicePrivateKeyJson = await e2eeExportPrivateKey(deviceKeyPair);
+        publicKey = await e2eeExportPublicKey(deviceKeyPair);
+        localStorage.setItem(E2EE_DEVICE_PRIVATE_KEY, devicePrivateKeyJson);
+        localStorage.setItem(E2EE_DEVICE_PUBLIC_KEY, publicKey);
+    }
+    if (!publicKey) {
+        throw new Error("The encrypted-device public key is missing.");
+    }
+    await apiRequest("/e2ee/devices", {
+        method: "PUT",
+        body: JSON.stringify({
+            device_id: deviceId,
+            public_key: publicKey
+        })
+    });
+    const device = await apiRequest(`/e2ee/devices/${deviceId}`);
+    if (!device.approved) {
+        const approved = window.confirm(
+            "Approve this device for encrypted Zircon messages?"
+        );
+        if (!approved) {
+            throw new Error("This device has not been approved for encrypted messages.");
+        }
+        const wrappedAccountPrivateKey = await e2eeWrapAccountPrivateKey(
+            state.e2eePrivateKey,
+            publicKey
+        );
+        await apiRequest("/e2ee/devices/approve", {
+            method: "POST",
+            body: JSON.stringify({
+                device_id: deviceId,
+                wrapped_account_private_key: wrappedAccountPrivateKey
+            })
+        });
+    }
+}
+
+async function ensureE2EEResourceKey(resourceType, resourceId) {
+    const mapKey = `${resourceType}:${resourceId}`;
+    if (state.e2eeResourceKeys.has(mapKey)) {
+        return state.e2eeResourceKeys.get(mapKey);
+    }
+    const shares = await apiRequest(
+        `/e2ee/shares/${resourceType}/${resourceId}`
+    );
+    const ownShare = shares.find(
+        share => share.recipient_id === state.user.id
+    );
+    if (ownShare) {
+        const resourceKey = await e2eeUnwrapResourceKey(
+            ownShare.wrapped_key,
+            state.e2eePrivateKey
+        );
+        state.e2eeResourceKeys.set(mapKey, resourceKey);
+        return resourceKey;
+    }
+
+    const recipients = await apiRequest(
+        `/e2ee/resources/${resourceType}/${resourceId}/keys`
+    );
+    if (!recipients.length) {
+        throw new Error("No members in this conversation have an E2EE key.");
+    }
+    const resourceKey = await e2eeCreateResourceKey();
+    for (const recipient of recipients) {
+        const wrappedKey = await e2eeWrapResourceKey(
+            resourceKey,
+            recipient.public_key
+        );
+        await apiRequest("/e2ee/shares", {
+            method: "PUT",
+            body: JSON.stringify({
+                resource_type: resourceType,
+                resource_id: resourceId,
+                recipient_id: recipient.user_id,
+                wrapped_key: wrappedKey,
+                wrapping_public_key: recipient.public_key
+            })
+        });
+    }
+    state.e2eeResourceKeys.set(mapKey, resourceKey);
+    return resourceKey;
+}
+
+async function decryptE2EEMessage(message, resourceType, resourceId) {
+    if (!message) {
+        return message;
+    }
+    const hasEncryptedContent = typeof message.content === "string" &&
+        message.content.startsWith("e2ee:");
+    const hasEncryptedFileName = typeof message.file_name === "string" &&
+        message.file_name.startsWith("e2ee:");
+    if (!hasEncryptedContent && !hasEncryptedFileName) {
+        return message;
+    }
+    try {
+        const resourceKey = await ensureE2EEResourceKey(
+            resourceType,
+            resourceId
+        );
+        const decrypted = { ...message };
+        if (typeof message.content === "string" &&
+            message.content.startsWith("e2ee:")) {
+            decrypted.content = await e2eeDecryptText(
+                message.content.slice("e2ee:".length),
+                resourceKey
+            );
+        }
+        if (typeof message.file_name === "string" &&
+            message.file_name.startsWith("e2ee:")) {
+            decrypted.file_name = await e2eeDecryptText(
+                message.file_name.slice("e2ee:".length),
+                resourceKey
+            );
+        }
+        return decrypted;
+    } catch (error) {
+        console.error("Could not decrypt message.", error);
+        return { ...message, content: "[Encrypted message unavailable]" };
+    }
+}
+
 async function startApp() {
     try {
+        await ensureE2EEKey();
+        await ensureE2EEDevice();
         const [settings, servers, profile, conversations, unread] = await Promise.all([
             apiRequest("/settings"),
             apiRequest("/servers"),
@@ -603,7 +796,12 @@ async function selectDirectConversation(conversation) {
             return;
         }
         for (const message of messages) {
-            state.messages.set(message.id, message);
+            const decrypted = await decryptE2EEMessage(
+                message,
+                "direct",
+                conversation.id
+            );
+            state.messages.set(decrypted.id, decrypted);
         }
         state.historyHasMore = messages.length === 50;
         updateHistoryControls();
@@ -664,7 +862,12 @@ async function selectChannel(channel) {
             return;
         }
         for (const message of messages) {
-            state.messages.set(message.id, message);
+            const decrypted = await decryptE2EEMessage(
+                message,
+                "channel",
+                channel.id
+            );
+            state.messages.set(decrypted.id, decrypted);
         }
         if (!document.hidden) {
             await authorizedFetch(
@@ -732,7 +935,12 @@ async function loadOlderMessages() {
             return;
         }
         for (const message of messages) {
-            state.messages.set(message.id, message);
+            const decrypted = await decryptE2EEMessage(
+                message,
+                isDirect ? "direct" : "channel",
+                isDirect ? conversationId : channelId
+            );
+            state.messages.set(decrypted.id, decrypted);
         }
         state.historyHasMore = messages.length === 50;
         renderMessages();
@@ -1247,10 +1455,29 @@ async function downloadAttachment(message, serverId) {
         `/servers/${serverId}` +
         `/channels/${message.channel_id}/messages/${message.id}/file`;
     const response = await authorizedFetch(path);
-    const objectUrl = URL.createObjectURL(await response.blob());
+    const blob = await response.blob();
+    let downloadBlob = blob;
+    let downloadName = message.file_name;
+    if (message.file_name && message.file_name.startsWith("e2ee:")) {
+        const resourceKey = await ensureE2EEResourceKey(
+            "channel",
+            message.channel_id
+        );
+        downloadBlob = new Blob([
+            await e2eeDecryptBytes(
+                await blob.text(),
+                resourceKey
+            )
+        ]);
+        downloadName = await e2eeDecryptText(
+            message.file_name.slice("e2ee:".length),
+            resourceKey
+        );
+    }
+    const objectUrl = URL.createObjectURL(downloadBlob);
     const link = document.createElement("a");
     link.href = objectUrl;
-    link.download = message.file_name;
+    link.download = downloadName;
     document.body.append(link);
     link.click();
     link.remove();
@@ -1287,7 +1514,7 @@ function connectWebSocket(serverId, channelId) {
         websocket.send(JSON.stringify({ type: "authenticate", token: accessToken }));
     });
 
-    websocket.addEventListener("message", (event) => {
+    websocket.addEventListener("message", async (event) => {
         if (state.websocket !== websocket) {
             return;
         }
@@ -1302,6 +1529,11 @@ function connectWebSocket(serverId, channelId) {
             connectionStatus.textContent = "Connected";
             void refreshMessageHistory(serverId, channelId);
         } else if (payload.type === "message" && payload.message) {
+            payload.message = await decryptE2EEMessage(
+                payload.message,
+                "channel",
+                channelId
+            );
             if (!state.searchActive) {
                 state.messages.set(payload.message.id, payload.message);
                 renderMessages();
@@ -1399,7 +1631,7 @@ function connectDirectWebSocket(conversationId) {
         connectionStatus.textContent = "Authenticating...";
         websocket.send(JSON.stringify({ type: "authenticate", token: accessToken }));
     });
-    websocket.addEventListener("message", (event) => {
+    websocket.addEventListener("message", async (event) => {
         if (state.websocket !== websocket) {
             return;
         }
@@ -1414,6 +1646,11 @@ function connectDirectWebSocket(conversationId) {
             connectionStatus.textContent = "Connected";
             void refreshDirectMessageHistory(conversationId);
         } else if (payload.type === "direct_message" && payload.message) {
+            payload.message = await decryptE2EEMessage(
+                payload.message,
+                "direct",
+                conversationId
+            );
             if (state.activeView === "direct" &&
                 state.selectedConversation &&
                 state.selectedConversation.id === conversationId) {
@@ -1682,8 +1919,26 @@ messageForm.addEventListener("submit", async (event) => {
         const serverId = state.selectedServer.id;
         const channelId = state.selectedChannel.id;
         const formData = new FormData();
-        formData.append("file", file);
-        formData.append("content", content);
+        const resourceKey = await ensureE2EEResourceKey("channel", channelId);
+        const encryptedFile = await e2eeEncryptBytes(
+            new Uint8Array(await file.arrayBuffer()),
+            resourceKey
+        );
+        const encryptedFileName = "e2ee:" + await e2eeEncryptText(
+            file.name,
+            resourceKey
+        );
+        formData.append(
+            "file",
+            new Blob([encryptedFile], { type: "application/octet-stream" }),
+            encryptedFileName
+        );
+        formData.append(
+            "content",
+            content ?
+                "e2ee:" + await e2eeEncryptText(content, resourceKey) :
+                ""
+        );
         if (state.replyTo) {
             formData.append("reply_to_id", String(state.replyTo.id));
         }
@@ -1725,8 +1980,26 @@ messageForm.addEventListener("submit", async (event) => {
         }
         return;
     }
+    const resourceType = isDirect ? "direct" : "channel";
+    const resourceId = isDirect ?
+        state.selectedConversation.id :
+        state.selectedChannel.id;
+    let encryptedContent;
+    try {
+        const resourceKey = await ensureE2EEResourceKey(
+            resourceType,
+            resourceId
+        );
+        encryptedContent = "e2ee:" + await e2eeEncryptText(
+            content,
+            resourceKey
+        );
+    } catch (error) {
+        showNotice(error.message);
+        return;
+    }
     state.websocket.send(JSON.stringify({
-        content,
+        content: encryptedContent,
         ...(isDirect ? {} : {
             reply_to_id: state.replyTo ? state.replyTo.id : null
         })

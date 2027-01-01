@@ -34,6 +34,31 @@ class ChatServerApiTests(unittest.TestCase):
         close_logging()
         self.temp_dir.cleanup()
 
+    def test_invalid_security_environment_values_are_rejected(self):
+        with patch.dict(
+            os.environ,
+            {"ZIRCON_PASSWORD_ITERATIONS": "not-a-number"},
+            clear=False,
+        ):
+            with self.assertRaises(RuntimeError):
+                from zircon_server.security import _environment_integer
+
+                _environment_integer(
+                    "ZIRCON_PASSWORD_ITERATIONS", 600_000, 310_000, 2_000_000
+                )
+
+    def test_invalid_cors_origin_is_rejected(self):
+        with patch.dict(
+            os.environ,
+            {"ZIRCON_CORS_ORIGINS": "not an origin"},
+            clear=False,
+        ):
+            with self.assertRaises(RuntimeError):
+                create_app(
+                    database_path=Path(self.temp_dir.name) / "cors.sqlite3",
+                    secret_key="test-secret-key-for-zircon-tests",
+                )
+
     def test_linux_build_uses_xdg_data_directory(self):
         data_home = str(Path(self.temp_dir.name) / "xdg-data")
         with patch("sys.platform", "linux"), patch.dict(
@@ -125,6 +150,22 @@ class ChatServerApiTests(unittest.TestCase):
         )
         self.assertEqual(duplicate.status_code, 409)
 
+    def test_login_sets_refresh_cookie_and_can_rotate_it(self):
+        self.register("refresh_user")
+        with patch.dict(os.environ, {"ZIRCON_COOKIE_SECURE": "false"}):
+            login = self.client.post(
+                "/api/auth/login",
+                json={"username": "refresh_user", "password": "secure-passphrase"},
+            )
+            refreshed = self.client.post("/api/auth/refresh")
+        self.assertEqual(login.status_code, 200)
+        self.assertIn("zircon_refresh", login.cookies)
+        old_refresh = login.cookies["zircon_refresh"]
+
+        self.assertEqual(refreshed.status_code, 200)
+        self.assertIn("access_token", refreshed.json())
+        self.assertNotEqual(old_refresh, refreshed.cookies["zircon_refresh"])
+
     def test_authentication_requests_are_limited_per_client_ip(self):
         for _ in range(10):
             response = self.client.post(
@@ -141,7 +182,11 @@ class ChatServerApiTests(unittest.TestCase):
         self.assertGreaterEqual(int(limited.headers["retry-after"]), 1)
 
     def test_health_checks_database_availability(self):
-        self.assertEqual(self.client.get("/health").json(), {"status": "ok"})
+        response = self.client.get("/health")
+        self.assertEqual(response.json(), {"status": "ok"})
+        self.assertEqual(response.headers["x-content-type-options"], "nosniff")
+        self.assertEqual(response.headers["x-frame-options"], "DENY")
+        self.assertIn("frame-ancestors 'none'", response.headers["content-security-policy"])
         with patch.object(
             self.app.state.database,
             "connect",
@@ -508,6 +553,27 @@ class ChatServerApiTests(unittest.TestCase):
                 "/api/me", headers=self.auth(revoked_after_backup)
             ).status_code,
             401,
+        )
+
+    def test_console_creates_and_restores_encrypted_database_backup(self):
+        saved_token, _ = self.register("encrypted_user")
+        backup_path = (
+            Path(self.temp_dir.name) / "backups" / "encrypted.sqlite3"
+        )
+        encrypted_path = backup_path.with_suffix(".sqlite3.encrypted")
+        console, output = self.operations_console()
+
+        with patch.dict(os.environ, {"ZIRCON_BACKUP_KEY": "test-backup-passphrase"}):
+            console.onecmd(f'backup "{backup_path}" --encrypt')
+            self.assertTrue(encrypted_path.is_file())
+            self.assertFalse(backup_path.exists())
+            self.assertIn("Database backup created:", output.getvalue())
+
+            console.onecmd(f'restore "{encrypted_path}" --yes')
+        self.assertIn(f"Database restored from {encrypted_path}.", output.getvalue())
+        self.assertEqual(
+            self.client.get("/api/me", headers=self.auth(saved_token)).status_code,
+            200,
         )
 
     def test_owner_controls_channels_members_invites_and_ownership(self):

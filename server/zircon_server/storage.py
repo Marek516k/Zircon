@@ -148,6 +148,40 @@ class Database:
                     token_hash TEXT PRIMARY KEY,
                     expires_at INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS refresh_tokens (
+                    token_hash TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    family_id TEXT NOT NULL,
+                    expires_at INTEGER NOT NULL,
+                    revoked INTEGER NOT NULL DEFAULT 0,
+                    replaced_by TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS e2ee_user_keys (
+                    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                    public_key TEXT NOT NULL,
+                    private_key_envelope TEXT NOT NULL,
+                    salt TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS e2ee_key_shares (
+                    resource_type TEXT NOT NULL,
+                    resource_id INTEGER NOT NULL,
+                    recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    wrapped_key TEXT NOT NULL,
+                    wrapping_public_key TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (resource_type, resource_id, recipient_id)
+                );
+                CREATE TABLE IF NOT EXISTS e2ee_devices (
+                    device_id TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    public_key TEXT NOT NULL,
+                    approved INTEGER NOT NULL DEFAULT 0,
+                    wrapped_account_private_key TEXT,
+                    created_at TEXT NOT NULL,
+                    approved_at TEXT
+                );
                 INSERT OR IGNORE INTO server_settings (id) VALUES (1);
                 """
             )
@@ -830,7 +864,8 @@ class Database:
             raise ValueError(f"Unknown server setting: {name}")
         with self.connect() as connection:
             connection.execute(
-                f"UPDATE server_settings SET {name} = ? WHERE id = 1", (value,)
+                f"UPDATE server_settings SET {name} = ? WHERE id = 1",
+                (value,)
             )
 
     def get_latest_message_at(self, author_id: int, server_id: int) -> str | None:

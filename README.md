@@ -22,6 +22,12 @@ When running the server from source, its default database is `server/database/zi
 
 The server listens on `127.0.0.1` by default, so it is reachable only from the same machine. The client permits plain HTTP only for loopback addresses; use HTTPS for any remote server so passwords, session tokens, and chat traffic are encrypted in transit. For remote access, put the server behind a TLS-enabled reverse proxy or use the HTTPS Cloudflare Quick Tunnel. Set `ZIRCON_HOST` only when the server must listen on a different interface, and do not expose its plain-HTTP listener to untrusted networks.
 
+Zircon adds defensive HTTP headers and uses `wss:` automatically for HTTPS API URLs. Set `ZIRCON_ENABLE_HSTS=true` only when the API is always served over HTTPS and all clients use that HTTPS origin. Zircon supports optional end-to-end encrypted text and attachment payloads, but server metadata and legacy/unencrypted payloads remain visible. Transport encryption is still required for every remote deployment.
+
+Zircon now supports optional end-to-end encrypted text and attachment payloads using recovery-phrase-protected account keys and per-resource key envelopes. The recovery phrase is the only recovery mechanism for encrypted data, so it must be stored safely. Search, moderation previews, and notification text continue to operate on server-visible metadata/payloads and should not be treated as encrypted until their respective client/server flows are redesigned.
+
+Browser sessions use HTTP-only access/refresh cookies with strict same-site policy where supported, plus bearer-token compatibility for the Neutralino client. Set `ZIRCON_COOKIE_SECURE=true` in HTTPS deployments; refresh tokens rotate and refresh-token reuse revokes the corresponding token family.
+
 ## Temporary Cloudflare tunnel
 
 Install `cloudflared` and ensure it is available on `PATH`, then start Zircon's console and run:
@@ -99,6 +105,17 @@ restore "C:\backups\zircon.sqlite3"
 ```
 
 Restore asks for confirmation because it replaces the live database; add `--yes` to skip the prompt. Zircon checks the backup before restoring and refreshes connected clients afterward. Store backups securely, and keep `ZIRCON_SECRET_KEY` separately and stable; it is not included in the database backup.
+
+For encrypted backups, set `ZIRCON_BACKUP_KEY` to a strong secret before starting the operations console, then run:
+
+```text
+backup "C:\backups\zircon.sqlite3" --encrypt
+restore "C:\backups\zircon.sqlite3.encrypted" --yes
+```
+
+Encrypted backups use PBKDF2-HMAC-SHA256 and authenticated Fernet encryption. Keep `ZIRCON_BACKUP_KEY` separate from the backup; losing it makes the backup unrecoverable. The operations console does not persist the passphrase.
+
+For at-rest protection of live data, deploy the database and attachment storage on an encrypted filesystem or encrypted volume. The SQLite database itself is not application-encrypted in this milestone; encrypted backups and full-volume/filesystem encryption are the supported at-rest options. Browser bearer tokens remain available for Neutralino compatibility, while web deployments can use HTTP-only cookies.
 
 ## Health check
 

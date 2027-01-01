@@ -40,6 +40,7 @@ signinForm.addEventListener("submit", async(event) => {
         const response = await fetch(
             `${serverUrl}/api/auth/${authMode === "login" ? "login" : "register"}`, {
                 method: "POST",
+                credentials: "include",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     username: usernameInput.value.trim(),

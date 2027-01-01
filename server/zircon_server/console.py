@@ -15,6 +15,7 @@ from fastapi import FastAPI
 from starlette.websockets import WebSocketDisconnect
 
 from .app import create_app
+from .backup_crypto import decrypt_backup, encrypt_backup
 from .security import hash_password
 from .tunnel import CloudflareQuickTunnel
 
@@ -254,13 +255,15 @@ class OperationsConsole(cmd.Cmd):
         self._write(f"Log retention set to {days} day(s).")
 
     def do_backup(self, argument: str) -> None:
-        """backup [destination]: create a consistent SQLite database backup."""
+        """backup [destination] [--encrypt]: create a consistent SQLite database backup."""
         try:
             parts = shlex.split(argument)
+            encrypt = "--encrypt" in parts
+            parts = [part for part in parts if part != "--encrypt"]
             if len(parts) > 1:
                 raise ValueError
         except ValueError:
-            self._write("Usage: backup [destination]")
+            self._write("Usage: backup [destination] [--encrypt]")
             return
 
         if parts:
@@ -274,6 +277,19 @@ class OperationsConsole(cmd.Cmd):
             )
         try:
             backup_path = self.app.state.database.backup_to(destination)
+            if encrypt:
+                passphrase = os.environ.get("ZIRCON_BACKUP_KEY")
+                if not passphrase:
+                    backup_path.unlink()
+                    raise ValueError(
+                        "ZIRCON_BACKUP_KEY must be set to create an encrypted backup."
+                    )
+                encrypted_path = backup_path.with_suffix(
+                    f"{backup_path.suffix}.encrypted"
+                )
+                encrypt_backup(backup_path, encrypted_path, passphrase)
+                backup_path.unlink()
+                backup_path = encrypted_path
         except (OSError, sqlite3.Error, ValueError) as error:
             self._write(f"Could not create database backup: {error}")
             return
@@ -291,11 +307,31 @@ class OperationsConsole(cmd.Cmd):
             self._write("Usage: restore <backup-file> [--yes]")
             return
         backup_path = Path(parts[0]).expanduser()
+        requested_backup_path = backup_path
+        temporary_backup = None
+        try:
+            if backup_path.read_bytes().startswith(b"ZIRCON-BACKUP1\x00"):
+                passphrase = os.environ.get("ZIRCON_BACKUP_KEY")
+                if not passphrase:
+                    self._write(
+                        "ZIRCON_BACKUP_KEY must be set to restore an encrypted backup."
+                    )
+                    return
+                temporary_backup = decrypt_backup(backup_path, passphrase)
+                backup_path = temporary_backup
+        except (OSError, ValueError) as error:
+            self._write(f"Could not read the database backup: {error}")
+            return
         if not confirm:
             self._write(
-                f"Replace the live database with {backup_path}? [y/N] "
+                f"Replace the live database with {requested_backup_path}? [y/N] "
             )
             if self.stdin.readline().strip().lower() not in ("y", "yes"):
+                if temporary_backup is not None:
+                    try:
+                        temporary_backup.unlink()
+                    except OSError:
+                        pass
                 self._write("Restore cancelled.")
                 return
 
@@ -304,6 +340,12 @@ class OperationsConsole(cmd.Cmd):
         except (OSError, sqlite3.Error, ValueError) as error:
             self._write(f"Could not restore database: {error}")
             return
+        finally:
+            if temporary_backup is not None:
+                try:
+                    temporary_backup.unlink()
+                except OSError:
+                    pass
 
         loop = self.app.state.event_loop
         if loop is not None and loop.is_running():
@@ -316,7 +358,7 @@ class OperationsConsole(cmd.Cmd):
                 self._write("Database restored, but active connections could not be closed.")
             except RuntimeError as error:
                 self._write(f"Database restored, but connections could not be closed: {error}")
-        self._write(f"Database restored from {backup_path}.")
+        self._write(f"Database restored from {requested_backup_path}.")
 
     def do_create(self, argument: str) -> None:
         """create <owner> "<name>": create a chat space and print its invite."""
