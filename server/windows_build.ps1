@@ -8,10 +8,19 @@ $buildPython = Join-Path $buildEnvironment "Scripts\python.exe"
 $uv = Get-Command uv -ErrorAction SilentlyContinue
 $configuredPython = $env:ZIRCON_BUILD_PYTHON
 
-if (-not (Test-Path $buildPython)) {
+function Test-BuildPython {
+    if (-not (Test-Path $buildPython)) {
+        return $false
+    }
+
+    & $buildPython -c "import html; html.escape('ok')" 2>$null
+    return $LASTEXITCODE -eq 0
+}
+
+if (-not (Test-BuildPython)) {
     if ($uv) {
         $python = if ($configuredPython) { $configuredPython } else { "3.14" }
-        & $uv.Source venv --allow-existing --python $python $buildEnvironment
+        & $uv.Source venv --clear --allow-existing --python $python $buildEnvironment
         if ($LASTEXITCODE -ne 0) {
             throw "Could not create the isolated build environment."
         }
@@ -33,6 +42,11 @@ if ($LASTEXITCODE -ne 0) {
     throw "Could not install the Windows executable build dependencies."
 }
 
+& $buildPython -c "import html, multipart; html.escape('ok')"
+if ($LASTEXITCODE -ne 0) {
+    throw "The build environment is missing required runtime modules."
+}
+
 $outputDirectory = Join-Path $serverDirectory "dist"
 $workDirectory = Join-Path $serverDirectory ".build\pyinstaller"
 New-Item -ItemType Directory -Force -Path (Join-Path $serverDirectory ".build") | Out-Null
@@ -48,6 +62,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $serverDirectory ".build") 
     --paths $serverDirectory `
     --collect-all uvicorn `
     --collect-all websockets `
+    --collect-all cryptography `
     (Join-Path $serverDirectory "cli\console_launcher.py")
 
 if ($LASTEXITCODE -ne 0) {

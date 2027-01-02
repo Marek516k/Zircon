@@ -348,9 +348,19 @@
         </form>
     </dialog>
 
+    <dialog id="confirm-dialog" class="app-dialog confirm-dialog" aria-labelledby="confirm-title">
+        <form class="dialog-form confirm-form" id="confirm-form">
+            <h2 id="confirm-title">Confirm action</h2>
+            <p id="confirm-message"></p>
+            <div class="confirm-actions">
+                <button class="secondary-button" id="confirm-no" type="button">No</button>
+                <button class="danger-button" id="confirm-yes" type="submit">Yes</button>
+            </div>
+        </form>
+    </dialog>
+
     <script src="js/neutralino.js"></script>
     <script src="js/server_url.js?v=1"></script>
-    <script src="js/e2ee.js?v=1"></script>
     <script src="js/main.js?v=16"></script>
 
 </body>

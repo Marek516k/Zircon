@@ -1,0 +1,148 @@
+2027-01-02 16:14:21,165 ERROR fastapi: Form data requires "python-multipart" to be installed. 
+You can install "python-multipart" with: 
+
+pip install python-multipart
+
+2027-01-02 16:15:32,879 INFO uvicorn.error: Started server process [24256]
+2027-01-02 16:15:32,879 INFO uvicorn.error: Waiting for application startup.
+2027-01-02 16:15:32,882 INFO uvicorn.error: Application startup complete.
+2027-01-02 16:15:32,883 INFO uvicorn.error: Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
+2027-01-02 16:15:38,108 INFO uvicorn.access: 127.0.0.1:64715 - "GET /health HTTP/1.1" 200
+2027-01-02 16:36:20,417 INFO uvicorn.access: 127.0.0.1:54077 - "GET /health HTTP/1.1" 200
+2027-01-02 16:36:24,564 INFO uvicorn.access: 2001:1aef:57b:5bad:510c:8abe:9d7a:2058:0 - "GET /health HTTP/1.1" 200
+2027-01-02 16:47:07,087 INFO uvicorn.access: 2001:1aef:57b:5bad:510c:8abe:9d7a:2058:0 - "OPTIONS /api/auth/login HTTP/1.1" 200
+2027-01-02 16:47:07,470 INFO uvicorn.access: 2001:1aef:57b:5bad:510c:8abe:9d7a:2058:0 - "POST /api/auth/login HTTP/1.1" 401
+2027-01-02 16:47:17,263 INFO uvicorn.access: 2001:1aef:57b:5bad:510c:8abe:9d7a:2058:0 - "OPTIONS /api/auth/register HTTP/1.1" 200
+2027-01-02 16:47:17,605 INFO uvicorn.access: 2001:1aef:57b:5bad:510c:8abe:9d7a:2058:0 - "POST /api/auth/register HTTP/1.1" 409
+2027-01-02 16:47:21,360 INFO uvicorn.access: 2001:1aef:57b:5bad:510c:8abe:9d7a:2058:0 - "POST /api/auth/login HTTP/1.1" 401
+2027-01-02 16:47:27,782 INFO uvicorn.access: 2001:1aef:57b:5bad:510c:8abe:9d7a:2058:0 - "POST /api/auth/login HTTP/1.1" 401
+2027-01-02 16:47:30,991 INFO uvicorn.access: 2001:1aef:57b:5bad:510c:8abe:9d7a:2058:0 - "POST /api/auth/login HTTP/1.1" 401
+2027-01-02 16:47:39,337 INFO uvicorn.access: 2001:1aef:57b:5bad:510c:8abe:9d7a:2058:0 - "POST /api/auth/login HTTP/1.1" 401
+2027-01-02 16:47:41,855 INFO uvicorn.access: 2001:1aef:57b:5bad:510c:8abe:9d7a:2058:0 - "POST /api/auth/register HTTP/1.1" 201
+2027-01-02 16:47:42,078 INFO uvicorn.access: 2001:1aef:57b:5bad:510c:8abe:9d7a:2058:0 - "OPTIONS /api/e2ee/me HTTP/1.1" 200
+2027-01-02 16:47:42,231 INFO uvicorn.access: 2001:1aef:57b:5bad:510c:8abe:9d7a:2058:0 - "GET /api/e2ee/me HTTP/1.1" 200
+2027-01-02 16:47:42,930 INFO uvicorn.access: 2001:1aef:57b:5bad:510c:8abe:9d7a:2058:0 - "OPTIONS /api/e2ee/me HTTP/1.1" 200
+2027-01-02 16:47:43,087 INFO uvicorn.access: 2001:1aef:57b:5bad:510c:8abe:9d7a:2058:0 - "PUT /api/e2ee/me HTTP/1.1" 422
+2027-01-02 16:57:07,274 INFO uvicorn.error: Started server process [24544]
+2027-01-02 16:57:07,275 INFO uvicorn.error: Waiting for application startup.
+2027-01-02 16:57:07,278 INFO uvicorn.error: Application startup complete.
+2027-01-02 16:57:07,278 INFO uvicorn.error: Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
+2027-01-02 16:57:12,325 INFO uvicorn.access: 127.0.0.1:57403 - "GET /health HTTP/1.1" 200
+2027-01-02 17:22:53,963 INFO uvicorn.error: Started server process [11760]
+2027-01-02 17:22:53,963 INFO uvicorn.error: Waiting for application startup.
+2027-01-02 17:22:53,967 INFO uvicorn.error: Application startup complete.
+2027-01-02 17:22:53,968 INFO uvicorn.error: Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
+2027-01-02 17:22:56,615 INFO uvicorn.access: 127.0.0.1:51529 - "GET /health HTTP/1.1" 200
+2027-01-02 17:23:12,514 INFO uvicorn.access: 127.0.0.1:50998 - "OPTIONS /api/auth/login HTTP/1.1" 200
+2027-01-02 17:23:12,585 INFO uvicorn.access: 127.0.0.1:50999 - "GET /openapi.json HTTP/1.1" 200
+2027-01-02 17:23:34,220 INFO uvicorn.access: 127.0.0.1:52894 - "POST /api/auth/login HTTP/1.1" 422
+2027-01-02 17:23:36,758 INFO uvicorn.access: 127.0.0.1:52895 - "POST /api/auth/login HTTP/1.1" 401
+2027-01-02 17:24:06,500 INFO uvicorn.error: 127.0.0.1:52912 - "WebSocket /api/servers/1/channels/1/ws" [accepted]
+2027-01-02 17:24:06,501 INFO uvicorn.error: connection open
+2027-01-02 17:24:06,510 ERROR uvicorn.error: Exception in ASGI application
+Traceback (most recent call last):
+  File "C:\Users\rusla\Desktop\Zircon\server\zircon_server\app.py", line 2033, in chat_websocket
+    auth_message = await asyncio.wait_for(websocket.receive_json(), timeout=10)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python315\Lib\asyncio\tasks.py", line 495, in wait_for
+    return await fut
+           ^^^^^^^^^
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\starlette\websockets.py", line 142, in receive_json
+    self._raise_on_disconnect(message)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\starlette\websockets.py", line 120, in _raise_on_disconnect
+    raise WebSocketDisconnect(message["code"], message.get("reason"))
+starlette.websockets.WebSocketDisconnect: (1005, None)
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\starlette\websockets.py", line 92, in send
+    await self._send(message)
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\starlette\_exception_handler.py", line 39, in sender
+    await send(message)
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\uvicorn\protocols\websockets\websockets_sansio_impl.py", line 443, in send
+    raise ClientDisconnected()
+uvicorn.protocols.utils.ClientDisconnected
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\uvicorn\protocols\websockets\websockets_sansio_impl.py", line 416, in run_asgi
+    result = await self.app(self.scope, self.receive, self.send)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\uvicorn\middleware\proxy_headers.py", line 63, in __call__
+    return await self.app(scope, receive, send)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\fastapi\applications.py", line 1222, in __call__
+    await super().__call__(scope, receive, send)
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\starlette\applications.py", line 96, in __call__
+    await self.middleware_stack(scope, receive, send)
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\starlette\middleware\errors.py", line 151, in __call__
+    await self.app(scope, receive, send)
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\fastapi\telemetry\_asgi.py", line 164, in __call__
+    await self.app(scope, receive, send)
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\fastapi\_body_limit.py", line 80, in __call__
+    await self.app(scope, receive, send)
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\starlette\middleware\cors.py", line 79, in __call__
+    await self.app(scope, receive, send)
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\starlette\middleware\base.py", line 103, in __call__
+    await self.app(scope, receive, send)
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\starlette\middleware\exceptions.py", line 63, in __call__
+    await wrap_app_handling_exceptions(self.app, conn)(scope, receive, send)
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\starlette\_exception_handler.py", line 53, in wrapped_app
+    raise exc
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\starlette\_exception_handler.py", line 42, in wrapped_app
+    await app(scope, receive, sender)
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\fastapi\middleware\asyncexitstack.py", line 18, in __call__
+    await self.app(scope, receive, send)
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\starlette\routing.py", line 683, in __call__
+    await self.middleware_stack(scope, receive, send)
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\fastapi\routing.py", line 2965, in app
+    await route.handle(scope, receive, send)
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\starlette\routing.py", line 363, in handle
+    await self.app(scope, receive, send)
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\fastapi\routing.py", line 205, in app
+    await wrap_app_handling_exceptions(app, session)(scope, receive, send)
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\starlette\_exception_handler.py", line 53, in wrapped_app
+    raise exc
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\starlette\_exception_handler.py", line 42, in wrapped_app
+    await app(scope, receive, sender)
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\fastapi\routing.py", line 202, in app
+    await func(session)
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\fastapi\routing.py", line 873, in app
+    await dependant.call(**solved_result.values)
+  File "C:\Users\rusla\Desktop\Zircon\server\zircon_server\app.py", line 2035, in chat_websocket
+    await websocket.close(code=4401, reason="Authentication required.")
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\starlette\websockets.py", line 187, in close
+    await self.send({"type": "websocket.close", "code": code, "reason": reason or ""})
+  File "C:\Users\rusla\AppData\Roaming\Python\Python315\site-packages\starlette\websockets.py", line 95, in send
+    raise WebSocketDisconnect(code=1006)
+starlette.websockets.WebSocketDisconnect
+2027-01-02 17:24:17,500 INFO uvicorn.error: 127.0.0.1:64931 - "WebSocket /api/servers/1/channels/1/ws" [accepted]
+2027-01-02 17:24:17,500 INFO uvicorn.error: connection open
+2027-01-02 20:16:45,222 INFO uvicorn.access: 127.0.0.1:51907 - "OPTIONS /api/auth/login HTTP/1.1" 200
+2027-01-02 20:16:45,331 INFO uvicorn.access: 127.0.0.1:54718 - "POST /api/auth/login HTTP/1.1" 401
+2027-01-02 20:16:52,452 INFO uvicorn.access: 127.0.0.1:51680 - "OPTIONS /api/auth/register HTTP/1.1" 200
+2027-01-02 20:16:52,652 INFO uvicorn.access: 127.0.0.1:58261 - "POST /api/auth/register HTTP/1.1" 409
+2027-01-02 20:16:54,936 INFO uvicorn.access: 127.0.0.1:58261 - "POST /api/auth/login HTTP/1.1" 401
+2027-01-02 20:17:03,619 INFO uvicorn.access: 127.0.0.1:56080 - "POST /api/auth/login HTTP/1.1" 200
+2027-01-02 20:17:03,674 INFO uvicorn.access: 127.0.0.1:51141 - "OPTIONS /api/e2ee/me HTTP/1.1" 200
+2027-01-02 20:17:03,683 INFO uvicorn.access: 127.0.0.1:56080 - "GET /api/e2ee/me HTTP/1.1" 200
+2027-01-02 20:17:04,202 INFO uvicorn.access: 127.0.0.1:51141 - "OPTIONS /api/e2ee/me HTTP/1.1" 200
+2027-01-02 20:17:04,208 INFO uvicorn.access: 127.0.0.1:56080 - "PUT /api/e2ee/me HTTP/1.1" 422
+2027-01-02 20:17:18,681 INFO uvicorn.access: 127.0.0.1:62243 - "OPTIONS /api/unread HTTP/1.1" 200
+2027-01-02 20:17:18,681 INFO uvicorn.access: 127.0.0.1:55321 - "OPTIONS /api/dms HTTP/1.1" 200
+2027-01-02 20:17:18,694 INFO uvicorn.access: 127.0.0.1:49437 - "GET /api/unread HTTP/1.1" 200
+2027-01-02 20:17:18,695 INFO uvicorn.access: 127.0.0.1:55262 - "GET /api/dms HTTP/1.1" 200
+2027-01-02 20:51:34,007 INFO uvicorn.error: Started server process [23692]
+2027-01-02 20:51:34,007 INFO uvicorn.error: Waiting for application startup.
+2027-01-02 20:51:34,011 INFO uvicorn.error: Application startup complete.
+2027-01-02 20:51:34,012 INFO uvicorn.error: Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
+2027-01-02 20:51:36,841 INFO uvicorn.access: 127.0.0.1:63139 - "GET /openapi.json HTTP/1.1" 200
+2027-01-02 20:51:39,738 INFO uvicorn.access: 127.0.0.1:63144 - "GET /health HTTP/1.1" 200
+2027-01-02 21:04:01,888 INFO uvicorn.error: Started server process [12056]
+2027-01-02 21:04:01,888 INFO uvicorn.error: Waiting for application startup.
+2027-01-02 21:04:01,892 INFO uvicorn.error: Application startup complete.
+2027-01-02 21:04:01,893 INFO uvicorn.error: Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
+2027-01-02 21:04:04,616 INFO uvicorn.access: 127.0.0.1:53750 - "GET /health HTTP/1.1" 200

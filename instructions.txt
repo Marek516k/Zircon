@@ -2,7 +2,7 @@ Zircon quick start:
  - you will probably need admin permissions to install/open these
 
 Windows PowerShell:
-    winget install Python.Python.3.12
+    winget install Python.Python.3.15
     cd server
     python -m venv .venv
     .\.venv\Scripts\python -m pip install -r requirements.txt
@@ -17,6 +17,37 @@ Linux or macOS:
 
 The server runs at http://127.0.0.1:8000. In the console, type "help" to see
 available commands and "exit" or use ctrl + c, to stop the server.
+
+Security configuration:
+    ZIRCON_SECRET_KEY should be a long stable secret. The packaged console
+    creates one in the persistent data directory when it is unset.
+    ZIRCON_PASSWORD_ITERATIONS controls PBKDF2 work (minimum 310000,
+    default 600000). ZIRCON_TOKEN_LIFETIME_SECONDS controls access-token
+    lifetime (minimum 60 seconds, default 604800 seconds).
+    ZIRCON_CORS_ORIGINS sets allowed browser origins; use explicit HTTPS
+    origins for production rather than "*".
+    ZIRCON_COOKIE_SECURE=true is recommended for HTTPS deployments.
+    ZIRCON_ENABLE_HSTS=true only when every client always uses HTTPS.
+
+Encrypted backups:
+    Set ZIRCON_BACKUP_KEY to a strong secret before starting the console.
+    In the console, run "backup \"C:\\backups\\zircon.sqlite3\" --encrypt".
+    Restore with "restore \"C:\\backups\\zircon.sqlite3.encrypted\"".
+    Keep ZIRCON_BACKUP_KEY separate from the backup. Losing it makes the
+    encrypted backup unrecoverable.
+
+Encrypted chat:
+    Zircon supports recovery-phrase-protected end-to-end encryption for text
+    and attachment payloads. Save the recovery phrase securely. It is required
+    to unlock encrypted messages and cannot be reset by the server. Server
+    metadata, legacy plaintext messages, and encrypted-search limitations
+    remain visible and should be considered before production use.
+
+Live database at-rest encryption:
+    The SQLite database is not application-encrypted. Deploy it and its
+    attachments on an encrypted filesystem or full-volume encryption for
+    at-rest protection. Keep ZIRCON_BACKUP_KEY and ZIRCON_SECRET_KEY outside
+    the database and backup locations.
 
 Build the server .exe file:
     Windows: .\server\windows_build.ps1

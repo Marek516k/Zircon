@@ -80,6 +80,7 @@ class Database:
                     content TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     edited_at TEXT,
+                    edited_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
                     reply_to_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
                     pinned_at TEXT,
                     pinned_by INTEGER REFERENCES users(id) ON DELETE SET NULL
@@ -157,31 +158,9 @@ class Database:
                     replaced_by TEXT,
                     created_at TEXT NOT NULL
                 );
-                CREATE TABLE IF NOT EXISTS e2ee_user_keys (
-                    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-                    public_key TEXT NOT NULL,
-                    private_key_envelope TEXT NOT NULL,
-                    salt TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS e2ee_key_shares (
-                    resource_type TEXT NOT NULL,
-                    resource_id INTEGER NOT NULL,
-                    recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                    wrapped_key TEXT NOT NULL,
-                    wrapping_public_key TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    PRIMARY KEY (resource_type, resource_id, recipient_id)
-                );
-                CREATE TABLE IF NOT EXISTS e2ee_devices (
-                    device_id TEXT PRIMARY KEY,
-                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                    public_key TEXT NOT NULL,
-                    approved INTEGER NOT NULL DEFAULT 0,
-                    wrapped_account_private_key TEXT,
-                    created_at TEXT NOT NULL,
-                    approved_at TEXT
-                );
+                DROP TABLE IF EXISTS e2ee_devices;
+                DROP TABLE IF EXISTS e2ee_key_shares;
+                DROP TABLE IF EXISTS e2ee_user_keys;
                 INSERT OR IGNORE INTO server_settings (id) VALUES (1);
                 """
             )
@@ -246,6 +225,7 @@ class Database:
             }
             for name, definition in {
                 "edited_at": "TEXT",
+                "edited_by": "INTEGER REFERENCES users(id) ON DELETE SET NULL",
                 "reply_to_id": "INTEGER REFERENCES messages(id) ON DELETE SET NULL",
                 "pinned_at": "TEXT",
                 "pinned_by": "INTEGER REFERENCES users(id) ON DELETE SET NULL",
@@ -946,7 +926,8 @@ class Database:
                        users.username AS author_username,
                        users.nickname AS author_nickname,
                        users.avatar_data AS author_avatar_data, messages.content,
-                       messages.created_at, messages.edited_at, messages.reply_to_id,
+                       messages.created_at, messages.edited_at, messages.edited_by,
+                       messages.reply_to_id,
                        messages.pinned_at, messages.pinned_by,
                        attachments.file_name, attachments.file_size,
                        reply.content AS reply_content,
@@ -978,15 +959,15 @@ class Database:
         return result
 
     def edit_message(
-        self, message_id: int, author_id: int, content: str
+        self, message_id: int, author_id: int, content: str, editor_id: int
     ) -> dict | None:
         with self.connect() as connection:
             cursor = connection.execute(
                 """
-                UPDATE messages SET content = ?, edited_at = ?
+                UPDATE messages SET content = ?, edited_at = ?, edited_by = ?
                 WHERE id = ? AND author_id = ?
                 """,
-                (content, utc_now(), message_id, author_id),
+                (content, utc_now(), editor_id, message_id, author_id),
             )
         return self.get_message(message_id) if cursor.rowcount else None
 

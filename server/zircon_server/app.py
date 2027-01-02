@@ -110,26 +110,6 @@ class PasswordChangeInput(BaseModel):
 class AccountDeleteInput(BaseModel):
     password: str = Field(min_length=6, max_length=32)
 
-class E2EEUserKeyInput(BaseModel):
-    public_key: str = Field(min_length=1, max_length=20_000)
-    private_key_envelope: str = Field(min_length=1, max_length=20_000)
-    salt: str = Field(min_length=16, max_length=128)
-
-class E2EEKeyShareInput(BaseModel):
-    resource_type: Literal["channel", "direct"]
-    resource_id: int = Field(gt=0)
-    recipient_id: int = Field(gt=0)
-    wrapped_key: str = Field(min_length=1, max_length=20_000)
-    wrapping_public_key: str = Field(min_length=1, max_length=20_000)
-
-class E2EEDeviceInput(BaseModel):
-    device_id: str = Field(min_length=16, max_length=128)
-    public_key: str = Field(min_length=1, max_length=20_000)
-
-class E2EEDeviceApprovalInput(BaseModel):
-    device_id: str = Field(min_length=16, max_length=128)
-    wrapped_account_private_key: str = Field(min_length=1, max_length=20_000)
-
 class DirectConversationInput(BaseModel):
     username: str = Field(min_length=3, max_length=32)
 
@@ -453,8 +433,6 @@ def create_app(
     def message_policy_error(
         author_id: int, server_id: int, content: str
     ) -> tuple[int, str] | None:
-        if content.startswith("e2ee:"):
-            return None
         settings = database.get_settings()
         if len(content) > 4000:
             return 422, "Messages cannot exceed 4000 characters."
@@ -763,300 +741,6 @@ def create_app(
             path="/api/auth",
         )
         return {"access_token": access_token, "token_type": "bearer"}
-
-    @app.get("/api/e2ee/me")
-    def get_my_e2ee_key(user: dict = Depends(current_user)) -> dict:
-        with database.connect() as connection:
-            key = connection.execute(
-                """
-                SELECT public_key, private_key_envelope, salt, created_at
-                FROM e2ee_user_keys
-                WHERE user_id = ?
-                """,
-                (user["id"],),
-            ).fetchone()
-        return dict(key) if key is not None else {}
-
-    @app.put("/api/e2ee/me")
-    def set_my_e2ee_key(
-        payload: E2EEUserKeyInput,
-        user: dict = Depends(current_user),
-    ) -> dict:
-        with database.connect() as connection:
-            connection.execute(
-                """
-                INSERT INTO e2ee_user_keys (
-                    user_id, public_key, private_key_envelope, salt, created_at
-                )
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    public_key = excluded.public_key,
-                    private_key_envelope = excluded.private_key_envelope,
-                    salt = excluded.salt,
-                    created_at = excluded.created_at
-                """,
-                (
-                    user["id"],
-                    payload.public_key,
-                    payload.private_key_envelope,
-                    payload.salt,
-                    utc_now(),
-                ),
-            )
-        return {"status": "ok"}
-
-    @app.get("/api/e2ee/users/{user_id}/key")
-    def get_user_e2ee_key(
-        user_id: int,
-        user: dict = Depends(current_user),
-    ) -> dict:
-        with database.connect() as connection:
-            key = connection.execute(
-                """
-                SELECT public_key
-                FROM e2ee_user_keys
-                WHERE user_id = ?
-                """,
-                (user_id,),
-            ).fetchone()
-        if key is None:
-            raise HTTPException(status_code=404, detail="User has no E2EE key.")
-        return dict(key)
-
-    @app.get("/api/e2ee/shares/{resource_type}/{resource_id}")
-    def get_e2ee_shares(
-        resource_type: Literal["channel", "direct"],
-        resource_id: int,
-        user: dict = Depends(current_user),
-    ) -> list[dict]:
-        if resource_type == "channel":
-            with database.connect() as connection:
-                channel = connection.execute(
-                    """
-                    SELECT server_id
-                    FROM channels
-                    WHERE id = ?
-                    """,
-                    (resource_id,),
-                ).fetchone()
-            if channel is None:
-                raise HTTPException(status_code=404, detail="Channel not found.")
-            require_membership(channel["server_id"], user["id"])
-        else:
-            members = database.get_direct_conversation_members(resource_id)
-            if members is None or user["id"] not in members:
-                raise HTTPException(status_code=404, detail="Conversation not found.")
-        with database.connect() as connection:
-            rows = connection.execute(
-                """
-                SELECT recipient_id, wrapped_key, wrapping_public_key, created_at
-                FROM e2ee_key_shares
-                WHERE resource_type = ? AND resource_id = ?
-                  AND recipient_id = ?
-                """,
-                (resource_type, resource_id, user["id"]),
-            ).fetchall()
-        return [dict(row) for row in rows]
-
-    @app.get("/api/e2ee/resources/{resource_type}/{resource_id}/keys")
-    def get_e2ee_resource_keys(
-        resource_type: Literal["channel", "direct"],
-        resource_id: int,
-        user: dict = Depends(current_user),
-    ) -> list[dict]:
-        if resource_type == "channel":
-            with database.connect() as connection:
-                channel = connection.execute(
-                    "SELECT server_id FROM channels WHERE id = ?",
-                    (resource_id,),
-                ).fetchone()
-            if channel is None:
-                raise HTTPException(status_code=404, detail="Channel not found.")
-            require_membership(channel["server_id"], user["id"])
-            recipient_ids = [
-                member["id"]
-                for member in database.get_server_members(channel["server_id"])
-            ]
-        else:
-            recipient_ids = database.get_direct_conversation_members(resource_id)
-            if recipient_ids is None or user["id"] not in recipient_ids:
-                raise HTTPException(status_code=404, detail="Conversation not found.")
-        if not recipient_ids:
-            return []
-        with database.connect() as connection:
-            rows = connection.execute(
-                """
-                SELECT user_id, public_key
-                FROM e2ee_user_keys
-                WHERE user_id IN (%s)
-                """ % ",".join("?" for _ in recipient_ids),
-                tuple(recipient_ids),
-            ).fetchall()
-        return [dict(row) for row in rows]
-
-    @app.put("/api/e2ee/shares")
-    def set_e2ee_share(
-        payload: E2EEKeyShareInput,
-        user: dict = Depends(current_user),
-    ) -> dict:
-        if payload.resource_type == "channel":
-            with database.connect() as connection:
-                channel = connection.execute(
-                    """
-                    SELECT server_id
-                    FROM channels
-                    WHERE id = ?
-                    """,
-                    (payload.resource_id,),
-                ).fetchone()
-            if channel is None:
-                raise HTTPException(status_code=404, detail="Channel not found.")
-            require_membership(channel["server_id"], user["id"])
-            recipient_member = database.get_membership(
-                channel["server_id"], payload.recipient_id
-            )
-            if recipient_member is None:
-                raise HTTPException(
-                    status_code=404, detail="Recipient is not a channel member."
-                )
-        else:
-            members = database.get_direct_conversation_members(payload.resource_id)
-            if members is None or user["id"] not in members:
-                raise HTTPException(status_code=404, detail="Conversation not found.")
-            if payload.recipient_id not in members:
-                raise HTTPException(
-                    status_code=404, detail="Recipient is not in the conversation."
-                )
-        with database.connect() as connection:
-            recipient = connection.execute(
-                """
-                SELECT public_key
-                FROM e2ee_user_keys
-                WHERE user_id = ?
-                """,
-                (payload.recipient_id,),
-            ).fetchone()
-            if recipient is None:
-                raise HTTPException(
-                    status_code=404, detail="Recipient has no E2EE key."
-                )
-            if recipient["public_key"] != payload.wrapping_public_key:
-                raise HTTPException(
-                    status_code=409,
-                    detail="Recipient public key does not match the wrapped key.",
-                )
-            connection.execute(
-                """
-                INSERT INTO e2ee_key_shares (
-                    resource_type, resource_id, recipient_id, wrapped_key,
-                    wrapping_public_key, created_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(resource_type, resource_id, recipient_id)
-                DO UPDATE SET
-                    wrapped_key = excluded.wrapped_key,
-                    wrapping_public_key = excluded.wrapping_public_key,
-                    created_at = excluded.created_at
-                """,
-                (
-                    payload.resource_type,
-                    payload.resource_id,
-                    payload.recipient_id,
-                    payload.wrapped_key,
-                    payload.wrapping_public_key,
-                    utc_now(),
-                ),
-            )
-        return {"status": "ok"}
-
-    @app.get("/api/e2ee/devices")
-    def list_e2ee_devices(user: dict = Depends(current_user)) -> list[dict]:
-        with database.connect() as connection:
-            rows = connection.execute(
-                """
-                SELECT device_id, public_key, approved, created_at, approved_at
-                FROM e2ee_devices
-                WHERE user_id = ?
-                ORDER BY created_at
-                """,
-                (user["id"],),
-            ).fetchall()
-        return [dict(row) for row in rows]
-
-    @app.put("/api/e2ee/devices")
-    def register_e2ee_device(
-        payload: E2EEDeviceInput,
-        user: dict = Depends(current_user),
-    ) -> dict:
-        with database.connect() as connection:
-            connection.execute(
-                """
-                INSERT INTO e2ee_devices (
-                    device_id, user_id, public_key, approved, created_at
-                )
-                VALUES (?, ?, ?, 0, ?)
-                ON CONFLICT(device_id) DO UPDATE SET
-                    public_key = excluded.public_key,
-                    approved = 0,
-                    wrapped_account_private_key = NULL,
-                    created_at = excluded.created_at,
-                    approved_at = NULL
-                """,
-                (payload.device_id, user["id"], payload.public_key, utc_now()),
-            )
-        return {"status": "pending"}
-
-    @app.post("/api/e2ee/devices/approve")
-    def approve_e2ee_device(
-        payload: E2EEDeviceApprovalInput,
-        user: dict = Depends(current_user),
-    ) -> dict:
-        with database.connect() as connection:
-            device = connection.execute(
-                """
-                SELECT public_key
-                FROM e2ee_devices
-                WHERE device_id = ? AND user_id = ?
-                """,
-                (payload.device_id, user["id"]),
-            ).fetchone()
-            if device is None:
-                raise HTTPException(status_code=404, detail="Device not found.")
-            connection.execute(
-                """
-                UPDATE e2ee_devices
-                SET approved = 1,
-                    wrapped_account_private_key = ?,
-                    approved_at = ?
-                WHERE device_id = ? AND user_id = ?
-                """,
-                (
-                    payload.wrapped_account_private_key,
-                    utc_now(),
-                    payload.device_id,
-                    user["id"],
-                ),
-            )
-        return {"status": "approved"}
-
-    @app.get("/api/e2ee/devices/{device_id}")
-    def get_e2ee_device(
-        device_id: str,
-        user: dict = Depends(current_user),
-    ) -> dict:
-        with database.connect() as connection:
-            device = connection.execute(
-                """
-                SELECT device_id, public_key, approved,
-                       wrapped_account_private_key, approved_at
-                FROM e2ee_devices
-                WHERE device_id = ? AND user_id = ?
-                """,
-                (device_id, user["id"]),
-            ).fetchone()
-        if device is None:
-            raise HTTPException(status_code=404, detail="Device not found.")
-        return dict(device)
 
     @app.get("/api/me")
     def me(user: dict = Depends(current_user)) -> dict:
@@ -1718,7 +1402,9 @@ def create_app(
                 status_code=422,
                 detail=f"Messages cannot exceed {word_limit} words.",
             )
-        updated = database.edit_message(message_id, message["author_id"], content)
+        updated = database.edit_message(
+            message_id, message["author_id"], content, user["id"]
+        )
         if updated is None:
             raise HTTPException(status_code=404, detail="Message not found.")
         await broadcast(channel_id, {"type": "message_updated", "message_id": message_id})
@@ -2206,9 +1892,7 @@ def create_app(
                     continue
                 content = content.strip()
                 word_limit = database.get_settings()["message_word_limit"]
-                if not content.startswith("e2ee:") and (
-                    len(content) > 4000 or len(content.split()) > word_limit
-                ):
+                if len(content) > 4000 or len(content.split()) > word_limit:
                     await websocket.send_json(
                         {
                             "type": "error",
